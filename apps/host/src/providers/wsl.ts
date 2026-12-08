@@ -10,6 +10,7 @@ import {
   type RuntimeTool,
   type SpawnSpec,
 } from './types.js';
+import { bnb4bitCapability } from './quant-capability.js';
 
 const WSL_MNT = '/mnt/';
 
@@ -253,6 +254,30 @@ export class WslProvider implements RuntimeProvider {
       engines.push({ name: 'llama-factory', status: v ? 'installed' : 'not_installed', version: v });
     }
 
+    // 可选依赖：能力矩阵据此判定 QLoRA / 加速库是否真的可用
+    let packages: RuntimeTool[] = [];
+    if (first) {
+      // 用数组拼接而不是转义字符串：一行写错就会得到语法错误且被静默当成"没装"
+      const probeScript = [
+        'import json',
+        'import importlib.metadata as md',
+        'out = {}',
+        'for name in ("bitsandbytes", "accelerate", "trl"):',
+        '    try:',
+        '        out[name] = md.version(name)',
+        '    except Exception:',
+        '        out[name] = None',
+        'print(json.dumps(out))',
+      ].join('\n');
+      const r = await this.exec({ command: first.path, args: ['-c', probeScript], timeoutMs: 30_000 });
+      const parsed = safeJson<Record<string, string | null>>(r.stdout);
+      packages = Object.entries(parsed ?? {}).map(([name, version]) => ({
+        name,
+        status: version ? ('installed' as const) : ('not_installed' as const),
+        version: version ?? null,
+      }));
+    }
+
     // 发行版内 GPU 可见性
     const gpuRes = await this.exec({
       command: 'nvidia-smi',
@@ -284,6 +309,7 @@ export class WslProvider implements RuntimeProvider {
       pip,
       torch,
       engines,
+      packages,
       gpu,
       home,
       warnings,
@@ -365,10 +391,13 @@ export class WslProvider implements RuntimeProvider {
       },
       {
         id: 'bitsandbytes_4bit',
-        level: usable ? 'conditional' : 'no',
-        ...(usable
-          ? { reason: '需在环境内安装 bitsandbytes；WSL 上通常可用，但依赖 CUDA 版本与编译' }
-          : notUsable),
+        ...bnb4bitCapability({
+          usable,
+          ...(this.detail ? { notUsableReason: this.detail } : {}),
+          probed,
+          packages: runtimeProbe?.packages ?? null,
+          cudaAvailable: runtimeProbe?.torch.cudaAvailable ?? null,
+        }),
       },
       {
         id: 'flash_attn',

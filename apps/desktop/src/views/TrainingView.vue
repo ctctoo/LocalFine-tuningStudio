@@ -52,6 +52,29 @@ watch(selectedDatasetId, (id) => void loadDatasetVersions(id), { immediate: true
 /** 只有在确认"零版本"时才阻断，未探测完成不误伤 */
 const datasetBlocked = computed(() => datasetVersionCount.value === 0);
 
+const installingBnb = ref(false);
+
+/** 缺依赖不该让用户去敲命令：直接用环境安装能力装上，然后重新探测刷新能力矩阵。 */
+async function installBitsandbytes(): Promise<void> {
+  if (!selectedEnvId.value) {
+    ui.toast('warn', '请先选择运行环境');
+    return;
+  }
+  installingBnb.value = true;
+  try {
+    const ok = await envStore.install(selectedEnvId.value, ['bitsandbytes']);
+    if (ok) {
+      ui.toast('ok', 'bitsandbytes 已安装', '正在重新探测运行时…');
+      await system.refreshProbe('all');
+      ui.toast('ok', '探测完成', '若 CUDA 与内核匹配，QLoRA 应已可用');
+    } else {
+      ui.toast('bad', '安装失败', envStore.error ?? undefined);
+    }
+  } finally {
+    installingBnb.value = false;
+  }
+}
+
 async function createAndStart(): Promise<void> {
   if (!selectedEnvId.value || !selectedModelId.value || !selectedDatasetId.value) {
     ui.toast('warn', '请先选择运行环境、模型与数据集');
@@ -89,6 +112,15 @@ async function createAndStart(): Promise<void> {
           gradCheckpoint: gradCheckpoint.value,
         },
         lora: { rank: cfg.rank, alpha: cfg.alpha, dropout: cfg.dropout, targetModules: ['q_proj', 'k_proj', 'v_proj', 'o_proj'] },
+        ...(method.value === 'qlora'
+          ? {
+              quant: {
+                quantType: quant.quantType,
+                doubleQuant: quant.doubleQuant,
+                computeDtype: quant.computeDtype,
+              },
+            }
+          : {}),
       },
     });
     await api(`/api/tasks/${created.task.id}/start`, { method: 'POST' });
@@ -144,6 +176,23 @@ function applyPreset(key: 'low_vram' | 'balanced' | 'perf'): void {
 const runtime = computed(() => system.runtimes.find((r) => r.available && r.kind === 'windows-native') ?? system.runtimes.find((r) => r.available) ?? null);
 const bnbCap = computed(() => capabilityOf(runtime.value?.capabilityMatrix ?? null, 'bitsandbytes_4bit'));
 
+/** 包级能力以"所选训练环境"为准：runtime 级探测用的是发行版默认解释器，不等于 venv。 */
+const bnbReady = computed(() => {
+  const env = envStore.items.find((e) => e.id === selectedEnvId.value);
+  if (env && Object.prototype.hasOwnProperty.call(env.deps, 'bitsandbytes')) {
+    return Boolean(env.deps['bitsandbytes']);
+  }
+  return bnbCap.value?.level === 'yes';
+});
+
+const bnbReason = computed(() => {
+  const env = envStore.items.find((e) => e.id === selectedEnvId.value);
+  if (env && !Boolean(env.deps['bitsandbytes'])) {
+    return `环境 ${env.name} 内未检测到 bitsandbytes`;
+  }
+  return bnbCap.value?.reason ?? 'bitsandbytes 未就绪';
+});
+
 const estimate = computed(() =>
   estimateVram({
     paramsB: modelParams.value,
@@ -163,7 +212,7 @@ const riskLabel = computed(
 );
 
 const effectiveBatch = computed(() => cfg.batchSize * cfg.gradAccum);
-const qloraBlocked = computed(() => method.value === 'qlora' && bnbCap.value?.level !== 'yes');
+const qloraBlocked = computed(() => method.value === 'qlora' && !bnbReady.value);
 </script>
 
 <template>
@@ -247,9 +296,18 @@ const qloraBlocked = computed(() => method.value === 'qlora' && bnbCap.value?.le
 
           <div v-if="qloraBlocked" class="mt-3 rounded-md border border-warn/40 bg-warn/5 px-2.5 py-2">
             <p class="text-2xs leading-relaxed text-warn">
-              QLoRA 在当前运行时为「有条件可用」：{{ bnbCap?.reason ?? 'bitsandbytes 未就绪' }}。
-              在依赖安装并验证前，此配置不会被视为可运行。
+              QLoRA 当前不可用：{{ bnbReason }}。
             </p>
+            <div class="mt-1.5 flex items-center gap-2">
+              <button
+                class="ft-btn text-2xs"
+                :disabled="installingBnb || !selectedEnvId"
+                @click="installBitsandbytes"
+              >
+                {{ installingBnb ? '安装中…' : '安装 bitsandbytes' }}
+              </button>
+              <span class="text-[10px] text-muted">安装到所选环境，完成后自动重新探测</span>
+            </div>
           </div>
         </Panel>
 
@@ -422,8 +480,14 @@ const qloraBlocked = computed(() => method.value === 'qlora' && bnbCap.value?.le
 
           <button
             class="ft-btn ft-btn-primary mt-3 w-full"
-            :disabled="submitting || datasetBlocked"
-            :title="datasetBlocked ? '该数据集还没有训练文件，请先在数据集页生成' : ''"
+            :disabled="submitting || datasetBlocked || qloraBlocked"
+            :title="
+              datasetBlocked
+                ? '该数据集还没有训练文件，请先在数据集页生成'
+                : qloraBlocked
+                  ? 'QLoRA 缺少 bitsandbytes，请先安装或改用 LoRA'
+                  : ''
+            "
             @click="createAndStart"
           >
             {{ submitting ? '启动中…' : '创建并启动训练' }}

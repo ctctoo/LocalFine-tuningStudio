@@ -22,6 +22,7 @@ import type { EventBus } from '../events/bus.js';
 import type { AppPaths } from '../util/paths.js';
 import { safeJoin } from '../util/paths.js';
 import { createLogger } from '../logger.js';
+import { fingerprintSource, normalizeQuant, quantForFingerprint } from './quant.js';
 
 const log = createLogger('tasks');
 
@@ -32,6 +33,8 @@ export interface CreateTaskInput {
   method: 'lora' | 'qlora';
   base: Record<string, number | string | boolean>;
   lora: { rank: number; alpha: number; dropout: number; targetModules: string[] };
+  /** 仅 qlora 使用；结构与 Web 端 quant 面板一致 */
+  quant?: unknown;
   preset?: string;
   engine?: string;
 }
@@ -106,9 +109,21 @@ export class TaskManager {
     const valPath = version.val_path ? provider.toRuntimePath(version.val_path) : null;
     if (!trainPath) throw new FtError('FT_E1203', `训练文件路径无法映射: ${version.train_path}`);
 
+    // 量化配置必须参与指纹：否则 nf4 与 fp4、double quant 开关会复用同一条 config 记录
+    const quant = normalizeQuant(input.method, input.quant);
+
     const fingerprint = crypto
       .createHash('sha1')
-      .update(JSON.stringify({ m: input.modelId, d: version.id, method: input.method, base: input.base, lora: input.lora }))
+      .update(
+        fingerprintSource({
+          modelId: input.modelId,
+          datasetVersionId: version.id,
+          method: input.method,
+          base: input.base,
+          lora: input.lora,
+          quant: quantForFingerprint(quant),
+        }),
+      )
       .digest('hex')
       .slice(0, 16);
 
@@ -118,7 +133,7 @@ export class TaskManager {
       preset: input.preset ?? 'custom',
       base: input.base,
       lora: { ...input.lora, targetModules: input.lora.targetModules.length ? input.lora.targetModules : DEFAULT_TARGET_MODULES },
-      quant: null,
+      quant,
       fingerprint,
     });
 
@@ -159,6 +174,28 @@ export class TaskManager {
   private readonly pendingPaths = new Map<string, { model: string; train: string; val?: string; output: string }>();
 
   async start(id: string, opts: { resumeFrom?: string } = {}): Promise<TaskDTO> {
+    try {
+      return await this.startInner(id, opts);
+    } catch (e) {
+      // 启动阶段的失败必须落到 FAILED：否则任务会永远停在 VALIDATING，
+      // 界面上看起来像"还在检查"，实际什么都没发生。
+      const row = this.requireTask(id);
+      if (row.state === 'VALIDATING' || row.state === 'QUEUED') {
+        const err = e as Error & { code?: string };
+        try {
+          this.transition(row, 'FAILED', {
+            errorCode: typeof err.code === 'string' ? err.code : 'FT_E2002',
+            errorMessage: err.message,
+          });
+        } catch {
+          // 状态机拒绝时忽略，错误本身仍向上抛
+        }
+      }
+      throw e;
+    }
+  }
+
+  private async startInner(id: string, opts: { resumeFrom?: string } = {}): Promise<TaskDTO> {
     const row = this.requireTask(id);
     // 从 CREATED 才需要进入 VALIDATING；已 QUEUED（恢复场景）直接往下走
     if (row.state === 'CREATED') this.transition(row, 'VALIDATING');
@@ -172,6 +209,27 @@ export class TaskManager {
 
     // Worker 必须运行在训练环境里（WSL venv），否则引擎/依赖都不对
     const pythonPath = provider.venvPython(env.root_path);
+
+    // QLoRA 前置检查：在目标环境里真的 import 一次，而不是相信几天前的依赖快照。
+    // 训练进程会因此少跑几分钟再失败。
+    if (config.method === 'qlora') {
+      const probe = await provider.exec({
+        command: pythonPath,
+        args: ['-c', 'import bitsandbytes as b; print(b.__version__)'],
+        timeoutMs: 30_000,
+      });
+      if (probe.exitCode !== 0) {
+        const detail = (probe.stderr || probe.stdout || '').trim().slice(0, 200);
+        throw new FtError(
+          'FT_E1102',
+          '所选环境未安装可用的 bitsandbytes，QLoRA 无法运行',
+          detail
+            ? `可在训练页点击「安装 bitsandbytes」后重试。探测输出：${detail}`
+            : '可在训练页点击「安装 bitsandbytes」后重试',
+        );
+      }
+      log.info('qlora preflight ok', { bitsandbytes: probe.stdout.trim() });
+    }
     const status = this.supervisor.getStatus();
     const readyPython = (status.ready as { python?: string } | null)?.python;
     if (status.state !== 'ready' || readyPython !== pythonPath) {
@@ -188,13 +246,17 @@ export class TaskManager {
     if (row.state !== 'QUEUED') this.transition(row, 'QUEUED');
     const base = JSON.parse(config.base_json) as Record<string, number | string | boolean>;
     const lora = config.lora_json ? (JSON.parse(config.lora_json) as Record<string, unknown>) : null;
+    const quant = config.quant_json ? (JSON.parse(config.quant_json) as Record<string, unknown>) : null;
+    if (config.method === 'qlora' && !quant) {
+      throw new FtError('FT_E2002', '任务标记为 QLoRA，但配置里没有量化参数', '请重新创建训练任务');
+    }
 
     const accepted = await this.supervisor.request(
       'start_task',
       {
         task_id: id,
         engine: config.engine === 'auto' ? undefined : config.engine,
-        config: { method: config.method, base, lora },
+        config: { method: config.method, base, lora, ...(quant ? { quant } : {}) },
         paths,
         ...(opts.resumeFrom ? { resume_from: opts.resumeFrom } : {}),
       },

@@ -271,6 +271,8 @@ export interface RuntimeProbeDTO {
   pip: RuntimeToolDTO;
   torch: RuntimeToolDTO & { cudaAvailable: boolean | null; cudaVersion: string | null };
   engines: RuntimeToolDTO[];
+  /** 可选依赖（bitsandbytes / accelerate / trl 等），能力判定依据 */
+  packages?: RuntimeToolDTO[];
   gpu: { name: string; memoryTotalMiB: number } | null;
   home: string | null;
   warnings: string[];

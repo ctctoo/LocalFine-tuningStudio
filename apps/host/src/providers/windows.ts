@@ -15,6 +15,7 @@ import {
   type RuntimeTool,
   type SpawnSpec,
 } from './types.js';
+import { bnb4bitCapability, packagesFromDeps } from './quant-capability.js';
 
 /**
  * Windows 原生 Provider。
@@ -153,6 +154,7 @@ export class WindowsProvider implements RuntimeProvider {
       pip,
       torch,
       engines,
+      packages: packagesFromDeps(hostProbe.deps),
       gpu: gpu ? { name: gpu.name, memoryTotalMiB: gpu.memoryTotalMiB } : null,
       home: os.homedir(),
       warnings,
@@ -204,8 +206,13 @@ export class WindowsProvider implements RuntimeProvider {
       },
       {
         id: 'bitsandbytes_4bit',
-        level: 'conditional',
-        reason: 'Windows 需 bitsandbytes 预编译 wheel；缺失时 QLoRA 不可用（建议改用 WSL）',
+        ...bnb4bitCapability({
+          usable: this.available,
+          ...(this.detail ? { notUsableReason: this.detail } : {}),
+          probed: runtimeProbe?.status === 'ok',
+          packages: runtimeProbe?.packages ?? packagesFromDeps(probe.deps),
+          cudaAvailable: runtimeProbe?.torch.cudaAvailable ?? null,
+        }),
       },
       {
         id: 'flash_attn',

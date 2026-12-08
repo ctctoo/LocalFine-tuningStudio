@@ -77,7 +77,7 @@ def main(argv: list[str]) -> int:
 
     try:
         import torch
-        from peft import LoraConfig, PeftModel, get_peft_model
+        from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
         from transformers import AutoModelForCausalLM, AutoTokenizer
     except Exception as exc:
         log_info({"stage": "import_failed", "error": f"{type(exc).__name__}: {exc}"})
@@ -138,7 +138,49 @@ def main(argv: list[str]) -> int:
 
     # ---------- 模型 + LoRA ----------
     log_info({"stage": "load_model"})
+    # ---------- QLoRA：4bit 量化加载 ----------
+    # 4bit 权重只能驻留 GPU；量化后基座不可训练，LoRA 必须在 prepare_model_for_kbit_training 之后注入。
+    quant_cfg = cfg.get("quant") if cfg.get("method") == "qlora" else None
+    use_4bit = isinstance(quant_cfg, dict) and bool(quant_cfg)
     load_kwargs: dict[str, Any] = {"trust_remote_code": False, "low_cpu_mem_usage": True}
+    if use_4bit:
+        if not cuda:
+            log_info({"stage": "failed", "error": "QLoRA 需要 CUDA：4bit 计算无法在 CPU 上进行"})
+            return 9
+        try:
+            from transformers import BitsAndBytesConfig
+        except Exception as exc:
+            log_info({"stage": "failed", "error": f"transformers 未提供 BitsAndBytesConfig: {exc}"})
+            return 9
+        compute_name = str(quant_cfg.get("computeDtype") or "bfloat16")
+        compute_dtype = getattr(torch, compute_name, torch.bfloat16)
+        try:
+            load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type=str(quant_cfg.get("quantType") or "nf4"),
+                bnb_4bit_use_double_quant=bool(quant_cfg.get("doubleQuant", True)),
+                bnb_4bit_compute_dtype=compute_dtype,
+            )
+        except Exception as exc:
+            log_info(
+                {
+                    "stage": "failed",
+                    "error": f"bitsandbytes 不可用（未安装，或与当前 torch/CUDA 版本不匹配）: {exc}",
+                }
+            )
+            return 9
+        # device_map 交给 bnb：量化层必须落在 GPU，再调用 .to(cuda) 会报错
+        load_kwargs["device_map"] = {"": 0}
+        log_info(
+            {
+                "stage": "quant_config",
+                "method": "qlora",
+                "quant_type": str(quant_cfg.get("quantType") or "nf4"),
+                "double_quant": bool(quant_cfg.get("doubleQuant", True)),
+                "compute_dtype": compute_name,
+            }
+        )
+
     try:
         model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch_dtype, **load_kwargs)
     except TypeError:
@@ -153,9 +195,26 @@ def main(argv: list[str]) -> int:
     except Exception as exc:
         log_info({"stage": "kernels_disable_failed", "error": str(exc)})
 
-    model.to(device)
+    if use_4bit:
+        try:
+            model = prepare_model_for_kbit_training(
+                model, use_gradient_checkpointing=bool(cfg.get("grad_checkpoint"))
+            )
+            if hasattr(model, "enable_input_require_grads"):
+                model.enable_input_require_grads()
+            log_info({"stage": "kbit_prepared"})
+        except Exception as exc:
+            log_info({"stage": "failed", "error": f"prepare_model_for_kbit_training 失败: {exc}"})
+            return 9
+    else:
+        model.to(device)
+
     if cfg.get("grad_checkpoint") and hasattr(model, "gradient_checkpointing_enable"):
-        model.gradient_checkpointing_enable()
+        # 4bit + 梯度检查点必须 use_reentrant=False，否则反传会因缺少输入梯度报错
+        try:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        except TypeError:
+            model.gradient_checkpointing_enable()
         if hasattr(model.config, "use_cache"):
             model.config.use_cache = False
 

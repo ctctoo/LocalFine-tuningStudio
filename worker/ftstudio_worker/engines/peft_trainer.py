@@ -83,6 +83,8 @@ class PeftTrainerEngine(TrainingEngine):
                 "bias": lora.get("bias", "none"),
             },
             "resume_from": req.resume_from,
+            # 仅 qlora 生效；训练脚本据此构造 BitsAndBytesConfig
+            "quant": req.quant if req.method == "qlora" else None,
         }
         with open(config_path, "w", encoding="utf-8") as fh:
             json.dump(config, fh, ensure_ascii=False, indent=2)

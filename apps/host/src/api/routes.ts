@@ -230,6 +230,7 @@ export function registerRoutes(router: Router, ctx: CoreContext): void {
         method?: 'lora' | 'qlora';
         base?: Record<string, number | string | boolean>;
         lora?: { rank: number; alpha: number; dropout: number; targetModules: string[] };
+        quant?: { quantType?: string; doubleQuant?: boolean; computeDtype?: string };
         preset?: string;
         engine?: string;
       };
@@ -244,6 +245,7 @@ export function registerRoutes(router: Router, ctx: CoreContext): void {
           method: b.method ?? 'lora',
           base: b.base ?? {},
           lora: b.lora ?? { rank: 8, alpha: 16, dropout: 0.05, targetModules: [] },
+          ...(b.quant ? { quant: b.quant } : {}),
           ...(b.preset ? { preset: b.preset } : {}),
           ...(b.engine ? { engine: b.engine } : {}),
         }),
