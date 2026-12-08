@@ -31,13 +31,13 @@ export const useModelStore = defineStore('models', {
       }
     },
 
-    async importModel(path: string, name?: string): Promise<ModelDetailDTO | null> {
+    async importModel(path: string, name?: string, distro?: string): Promise<ModelDetailDTO | null> {
       this.busy = true;
       this.error = null;
       try {
         const data = await api<{ model: ModelDetailDTO }>('/api/models/import', {
           method: 'POST',
-          json: { path, ...(name ? { name } : {}) },
+          json: { path, ...(name ? { name } : {}), ...(distro ? { distro } : {}) },
         });
         this.lastImport = data.model;
         await this.load();

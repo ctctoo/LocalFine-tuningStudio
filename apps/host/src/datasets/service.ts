@@ -25,6 +25,7 @@ import {
   type DatasetVersionRow,
 } from '../store/repos.js';
 import type { AppPaths } from '../util/paths.js';
+import type { ProviderRegistry } from '../providers/registry.js';
 import { safeJoin } from '../util/paths.js';
 import type { EventBus } from '../events/bus.js';
 import { createLogger } from '../logger.js';
@@ -107,6 +108,7 @@ export class ModelService {
     private readonly db: Db,
     private readonly paths: AppPaths,
     private readonly emit: (event: string, payload: unknown) => void = () => {},
+    private readonly providers?: ProviderRegistry,
   ) {}
 
   list(): ModelDetailDTO[] {
@@ -123,8 +125,41 @@ export class ModelService {
   }
 
   /** 导入 = 真实读取目录内容后落库；不复制权重文件（模型可能几十 GB）。 */
-  import(input: { path: string; name?: string }): ModelDetailDTO {
-    const info = inspectModelDir(input.path);
+  import(input: { path: string; name?: string; runtimeId?: string; distro?: string }): ModelDetailDTO {
+    const raw = input.path.trim().replace(/^"|"$/g, '');
+    const isLinux = raw.startsWith('/');
+    let fsDir: string | undefined;
+    let normalized = raw;
+
+    if (isLinux) {
+      // Linux 路径（如 /home/chan/...）：宿主 fs 看不到，必须经 Provider 映射成 UNC 只读检查。
+      // DB 仍保存 Linux 路径——训练时 toRuntimePath 对以 / 开头的路径直接放行。
+      let provider = input.runtimeId ? this.providers?.get(input.runtimeId) : undefined;
+      if (!provider && input.distro) provider = this.providers?.ensureWsl(input.distro);
+      if (!provider) provider = this.providers?.list().find((p) => p.kind === 'wsl');
+      if (!provider) {
+        throw new FtError('FT_E1201', '未找到可用的 WSL 运行时，无法导入 Linux 路径', '请在环境页接入 WSL 发行版');
+      }
+      normalized = raw.replace(/\/+$/, '') || '/';
+      const mapped = provider.toFsPath(normalized);
+      if (!mapped) throw new FtError('FT_E1203', `无法把 Linux 路径映射到宿主文件系统: ${normalized}`);
+      fsDir = mapped;
+    } else {
+      // Windows 路径：兼容 \\wsl.localhost\Distro\... 写法，归一化为 Linux 路径
+      const unc = raw.match(/^\\\\wsl\\.(?:localhost|\\$)\\([^\\]+)\\(.*)$/i);
+      if (unc && unc[2]) {
+        normalized = '/' + unc[2].replace(/\\/g, '/');
+        const distro = unc[1];
+        if (!distro) throw new FtError('FT_E1203', `无法从 UNC 路径解析发行版名: ${raw}`);
+        const provider = this.providers?.ensureWsl(distro);
+        const mapped = provider ? provider.toFsPath(normalized) : null;
+        if (!mapped) throw new FtError('FT_E1203', `无法解析 UNC 路径: ${raw}`);
+        fsDir = mapped;
+        if (!fsDir) throw new FtError('FT_E1203', `无法解析 UNC 路径: ${raw}`);
+      }
+    }
+
+    const info = inspectModelDir(normalized, fsDir);
     // 显式记录允许根：模型目录通常位于数据目录之外
     const parent = path.dirname(info.path);
     settingsRepo.addRoot(this.db, parent);

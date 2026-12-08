@@ -68,13 +68,16 @@ function classifyFile(name: string): ModelFileInfo['kind'] {
  * 检查目录是否为可用的 Hugging Face 模型目录。
  * 原则：只根据**文件内容**判断，不靠目录名猜；信息缺失就报缺失，不补齐默认值。
  */
-export function inspectModelDir(inputPath: string): ModelInspection {
-  const dir = path.resolve(inputPath);
-  if (!fs.existsSync(dir)) throw new FtError('FT_E4001', `目录不存在: ${dir}`);
+export function inspectModelDir(inputPath: string, fsDir?: string): ModelInspection {
+  // inputPath 是 runtime 视角路径（如 /home/chan/...），存库并用于训练；
+  // fsDir 是宿主可读路径（WSL → \\wsl.localhost\\Distro\\...），仅用于静态读取。
+  const dir = fsDir ?? path.resolve(inputPath);
+  if (!fs.existsSync(dir)) throw new FtError('FT_E4001', `目录不存在: ${dir}`, inputPath);
   const stat = fs.statSync(dir);
-  if (!stat.isDirectory()) throw new FtError('FT_E4001', `不是目录: ${dir}`);
+  if (!stat.isDirectory()) throw new FtError('FT_E4001', `不是目录: ${dir}`, inputPath);
 
-  const entries = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isFile());
+  // UNC/9p 下符号链接的 Dirent.isFile() 为 false，但目标可读；放宽到"非目录"
+  const entries = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => !d.isDirectory());
   const files: ModelFileInfo[] = entries.map((e) => {
     const full = path.join(dir, e.name);
     return { name: e.name, sizeBytes: safeSize(full), kind: classifyFile(e.name) };
@@ -85,20 +88,23 @@ export function inspectModelDir(inputPath: string): ModelInspection {
 
   const configPath = path.join(dir, 'config.json');
   const hasConfig = names.has('config.json');
-  if (!hasConfig) {
-    throw new FtError('FT_E4001', '缺少 config.json，不是有效的 Hugging Face 模型目录', dir);
+  const hasAdapterConfig = names.has('adapter_config.json');
+  // LoRA adapter 目录没有 config.json，只有 adapter_config.json —— 不能一刀切拒绝。
+  if (!hasConfig && !hasAdapterConfig) {
+    throw new FtError('FT_E4001', '缺少 config.json / adapter_config.json，不是有效的模型目录', dir);
   }
 
   let config: Record<string, unknown> = {};
-  try {
-    config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
-  } catch (e) {
-    throw new FtError('FT_E4001', `config.json 解析失败: ${(e as Error).message}`, configPath);
+  if (hasConfig) {
+    try {
+      config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    } catch (e) {
+      throw new FtError('FT_E4001', `config.json 解析失败: ${(e as Error).message}`, configPath);
+    }
   }
 
   const weightFiles = files.filter((f) => f.kind === 'weights').map((f) => f.name);
   const indexFile = files.find((f) => f.name.endsWith('.safetensors.index.json'));
-  const hasAdapterConfig = names.has('adapter_config.json');
 
   // 既无权重也无 adapter → 只有配置骨架，无法训练
   if (weightFiles.length === 0 && !hasAdapterConfig && !indexFile) {
@@ -174,7 +180,7 @@ export function inspectModelDir(inputPath: string): ModelInspection {
   if (tokenizerFiles.length === 0) {
     warnings.push('未找到 tokenizer 文件，训练前需要补齐（否则引擎无法编码数据）');
   }
-  if (!hasConfig) warnings.push('缺少 config.json');
+  if (!hasConfig) warnings.push('无 config.json（LoRA adapter 目录正常现象），合并时需指定基座模型');
 
   let kind: ModelInspection['kind'];
   if (hasAdapterConfig) kind = 'lora_adapter';
@@ -191,7 +197,7 @@ export function inspectModelDir(inputPath: string): ModelInspection {
 
   return {
     name: path.basename(dir),
-    path: dir,
+    path: inputPath,
     kind,
     architecture: architectures[0] ?? (typeof config.model_type === 'string' ? config.model_type : null),
     paramsCount,
@@ -253,6 +259,7 @@ function safeSize(p: string): number {
   try {
     return fs.statSync(p).size;
   } catch {
+    // UNC/9p 下部分符号链接无法 stat，但文件确实存在；不作为错误
     return 0;
   }
 }

@@ -139,3 +139,27 @@ describe('参数量估算', () => {
     expect(b! - a!).toBeGreaterThan(a! * 0.4);
   });
 });
+
+describe('双路径与 adapter 目录', () => {
+  it('fsDir 与 runtime 路径不同时，path 保留 runtime 视角', () => {
+    const root = makeModel('fsdir-case', {
+      architectures: ['Qwen2ForCausalLM'], hidden_size: 64, num_hidden_layers: 2,
+      vocab_size: 256, intermediate_size: 128,
+    }, { 'model.safetensors': Buffer.alloc(64), 'tokenizer.json': '{}' });
+    const x = inspectModelDir('/home/chan/models/tiny', root);
+    expect(x.path).toBe('/home/chan/models/tiny');
+    expect(x.kind).toBe('base');
+  });
+
+  it('无 config.json 但有 adapter_config.json 时识别为 adapter', () => {
+    const root = path.join(dir, 'bare-adapter');
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, 'adapter_config.json'), JSON.stringify({
+      r: 8, lora_alpha: 16, target_modules: ['q_proj'], base_model_name_or_path: 'Qwen/Qwen3.5-0.8B',
+    }));
+    fs.writeFileSync(path.join(root, 'adapter_model.safetensors'), Buffer.alloc(32));
+    const x = inspectModelDir(root);
+    expect(x.kind).toBe('lora_adapter');
+    expect(x.adapter?.r).toBe(8);
+  });
+});

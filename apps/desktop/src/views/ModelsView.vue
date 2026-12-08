@@ -11,6 +11,7 @@ import { MODEL_KIND_META, formatBytes, formatParams, formatTime } from '@/utils/
 const models = useModelStore();
 const ui = useUiStore();
 const importPath = ref('');
+const importDistro = ref('Ubuntu');
 const expanded = ref<string | null>(null);
 
 onMounted(() => models.load());
@@ -21,7 +22,8 @@ async function doImport(): Promise<void> {
     ui.toast('warn', '请输入模型目录路径');
     return;
   }
-  const model = await models.importModel(p);
+  const distro = p.startsWith('/') ? importDistro.value.trim() : undefined;
+  const model = await models.importModel(p, undefined, distro);
   if (model) {
     ui.toast('ok', `已导入 ${model.name}`, `${MODEL_KIND_META[model.kind]?.label ?? model.kind} · ${formatParams(model.paramsCount)} 参数`);
     importPath.value = '';
@@ -57,16 +59,23 @@ function toggleExpand(id: string): void {
           <input
             v-model="importPath"
             class="ft-input pl-8 font-mono"
-            placeholder="模型目录绝对路径，例如 D:\models\Qwen2.5-7B-Instruct"
+            placeholder="路径：D:\models\Qwen 或 /home/chan/models/Qwen（WSL）"
             @keyup.enter="doImport"
           />
         </div>
+        <input
+          v-model="importDistro"
+          class="ft-input w-[112px] font-mono"
+          title="WSL 发行版名（导入 /home/... 路径时需要）"
+          placeholder="WSL 发行版"
+        />
         <button class="ft-btn ft-btn-primary text-2xs" :disabled="models.busy" @click="doImport">
           <Upload :size="12" /> {{ models.busy ? '导入中…' : '导入模型' }}
         </button>
       </div>
       <p class="mb-3 text-[10px] leading-relaxed text-muted">
-        导入会真实读取目录内容：解析 config.json、权重分片与 tokenizer 文件；缺少关键文件会直接报错，不会用目录名猜测类型。
+        导入会真实读取目录内容：解析 config.json、权重分片与 tokenizer 文件；缺少关键文件会直接报错，不会用目录名猜测类型。<br />
+        WSL 内的模型（<span class="font-mono">/home/...</span>）通过 UNC 只读映射解析，训练时仍使用 Linux 路径。
       </p>
 
       <table v-if="models.items.length" class="ft-table">

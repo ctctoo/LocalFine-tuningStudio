@@ -165,9 +165,16 @@ export function registerRoutes(router: Router, ctx: CoreContext): void {
     /* ---------------------------------- 模型 ---------------------------------- */
     .add('GET', '/api/models', () => ({ models: ctx.models.list() }))
     .add('POST', '/api/models/import', ({ body }) => {
-      const b = (body ?? {}) as { path?: string; name?: string };
+      const b = (body ?? {}) as { path?: string; name?: string; runtimeId?: string; distro?: string };
       if (!b.path) throw new FtError('FT_E4001', '缺少目录路径');
-      return { model: ctx.models.import({ path: b.path, ...(b.name ? { name: b.name } : {}) }) };
+      return {
+        model: ctx.models.import({
+          path: b.path,
+          ...(b.name ? { name: b.name } : {}),
+          ...(b.runtimeId ? { runtimeId: b.runtimeId } : {}),
+          ...(b.distro ? { distro: b.distro } : {}),
+        }),
+      };
     })
     .add('POST', '/api/models/:id/reimport', ({ params }) => ({ model: ctx.models.reimport(params.id as string) }))
     .add('DELETE', '/api/models/:id', ({ params }) => {

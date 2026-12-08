@@ -91,7 +91,7 @@ async function main(): Promise<void> {
     bus.emit(event, payload);
   });
 
-  const models = new ModelService(db, config.paths, (event, payload) => bus.emit(event, payload));
+  const models = new ModelService(db, config.paths, (event, payload) => bus.emit(event, payload), providers);
   const datasets = new DatasetService(db, config.paths, (event, payload) => bus.emit(event, payload));
 
   const tasks = new TaskManager(db, providers, supervisor, bus, config.paths, config.workerDir);
