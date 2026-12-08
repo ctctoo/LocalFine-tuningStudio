@@ -58,6 +58,17 @@
 
 **偏离**：引擎用 transformers+PEFT 而非 LLaMA-Factory，理由见 `ARCHITECTURE.md` ADR-007。
 
+## P4 交付清单（已实现并实测）
+
+| 项 | 产物 |
+|---|---|
+| eval loss | trainer_peft.py 每 eval_steps 在验证集计算；DB `training_metrics.eval_loss`；前端双曲线 |
+| 实验归档 | `experiment_records` 自动写入配置、环境快照、数据集版本、final/best loss |
+| 实验对比 | `GET /api/experiments` + `/experiments` 页，勾选两条对比 13 项 |
+| Adapter 导出 | `POST /api/tasks/:id/export`，5 文件 + sha256 manifest |
+
+未做：Adapter 与基座合并为完整模型、自定义 Prompt 回答对比、测试集批量评估。
+
 ## 验证纪律
 
 每阶段收尾必须执行：

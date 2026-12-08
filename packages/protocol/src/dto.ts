@@ -275,3 +275,20 @@ export interface RuntimeProbeDTO {
   home: string | null;
   warnings: string[];
 }
+
+export interface ExperimentRecordDTO {
+  id: string;
+  taskId: string;
+  createdAt: string;
+  modelName: string | null;
+  datasetName: string | null;
+  environmentName: string | null;
+  runtimeId: string | null;
+  method: string;
+  preset: string;
+  engine: string;
+  config: Record<string, unknown>;
+  finalLoss: number | null;
+  bestEvalLoss: number | null;
+  notes: string | null;
+}

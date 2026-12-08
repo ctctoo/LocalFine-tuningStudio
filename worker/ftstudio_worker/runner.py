@@ -147,7 +147,13 @@ class TaskRunner:
                         "step": int(metrics.get("step", 0)),
                         "total_steps": total_steps,
                     }
-                    for key, out_key in (("loss", "loss"), ("learning_rate", "lr"), ("lr", "lr"), ("epoch", "epoch")):
+                    for key, out_key in (
+                        ("loss", "loss"),
+                        ("eval_loss", "eval_loss"),
+                        ("learning_rate", "lr"),
+                        ("lr", "lr"),
+                        ("epoch", "epoch"),
+                    ):
                         if key in metrics:
                             payload[out_key] = metrics[key]
                     self._emitter.emit("training_progress", payload, task_id)

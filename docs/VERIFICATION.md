@@ -153,6 +153,23 @@ CUDA 可在运行时内真正调用。执行式校验需 `wsl.exe` 放行后由�
 4. 检查点重复入库 → 加 `UNIQUE(task_id, path)` + `INSERT OR IGNORE`。
 5. 恢复时取到"写了一半"的最新检查点 → 改为取最新的 `resumable=1` 记录。
 
+## 2.9 Phase 4 实测（eval loss / 实验记录 / Adapter 导出）
+
+| 项 | 验证方式 | 结果 |
+|---|---|---|
+| eval loss 计算 | 训练脚本每 `eval_steps=4` 在 val.jsonl（4 条）上 `no_grad` 前向 | ✅ 5 个点：6.2650 → 6.2311，单调下降 |
+| eval loss 落库 | `GET /api/tasks/:id` | ✅ 18 个 train 点 + 5 个 eval 点共存；同名 step 的 upsert 用 COALESCE 避免互相覆盖 |
+| 双曲线 UI | `/tasks` 页 | ✅ train 实线 + eval 虚线图例，全部来自真实事件 |
+| 实验归档 | `POST /api/tasks/:id/start` → COMPLETED | ✅ `experiment_records` 自动写入：final 6.2306 / best eval 6.231124 / 完整配置 / 环境快照 / 数据集校验和 |
+| 实验 API 与对比 | `GET /api/experiments`、`/experiments` 页 | ✅ 5 条记录，勾选两条后对比 13 项参数与结果 |
+| Adapter 导出 | `POST /api/tasks/:id/export` | ✅ 5 个文件（adapter_model.safetensors 30 KB + config + tokenizer）复制到 exports/，manifest 带 sha256 |
+
+新增缺陷与修复（均为实测发现）：
+1. `peft_trainer.parse_metrics` 白名单漏 `eval_loss` → 补齐。
+2. `runner.py` 组装 `training_progress` 时未透传 `eval_loss` → 补齐。
+3. `training_metrics` 的 `ON CONFLICT DO UPDATE` 不更新 `eval_loss`，同 step 的 train/eval 事件互相覆盖 → 改为 COALESCE 保留两侧值。
+4. 导出响应读取检查写错层级（`out.files` 应为 `out.data.files`）→ 测试脚本修正，API 本身正常。
+
 ## 3. 代码完成但**未实测**的项
 
 | 项 | 原因 | 风险与替代方案 |
@@ -166,9 +183,9 @@ CUDA 可在运行时内真正调用。执行式校验需 `wsl.exe` 放行后由�
 
 ## 4. 未开始（Phase 3–5）
 
-训练执行（LLaMA-Factory 接入）、实时指标与曲线、检查点保存/恢复、产物导出与合并、实验对比、Unsloth/TRL/GGUF/多卡。
+Adapter 合并为完整模型、模型回答对比与批量评估、Unsloth/TRL-DPO/GGUF/多卡/远程 Linux。
 
-UI 中这些入口均为**禁用态并标注原因**，不提供可点击的假按钮。
+未实现的功能在 UI 中保持禁用或标注状态，不提供可点击的假按钮。
 
 ## 5. 复现步骤
 

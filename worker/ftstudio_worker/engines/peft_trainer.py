@@ -70,6 +70,7 @@ class PeftTrainerEngine(TrainingEngine):
             "seed": base.get("seed", 42),
             "logging_steps": base.get("loggingSteps", 1),
             "save_steps": base.get("saveSteps", 20),
+            "eval_steps": base.get("evalSteps", 10),
             "save_total_limit": base.get("saveTotalLimit", 2),
             "dtype": base.get("dtype", "bfloat16"),
             "grad_checkpoint": bool(base.get("gradCheckpoint", True)),
@@ -99,7 +100,7 @@ class PeftTrainerEngine(TrainingEngine):
             except json.JSONDecodeError:
                 return None
             out: dict[str, float] = {}
-            for key in ("step", "loss", "lr", "epoch", "gpu_mem_mb", "gpu_util"):
+            for key in ("step", "loss", "eval_loss", "lr", "epoch", "gpu_mem_mb", "gpu_util"):
                 value = raw.get(key)
                 if isinstance(value, (int, float)):
                     out[key] = float(value)

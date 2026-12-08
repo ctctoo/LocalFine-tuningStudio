@@ -132,8 +132,9 @@ def main(argv: list[str]) -> int:
     if not train_rows:
         log_info({"stage": "failed", "error": "训练集为空"})
         return 5
+    eval_rows: list[dict[str, list[int]]] = []
     if cfg.get("eval_file") and os.path.exists(cfg["eval_file"]):
-        build(cfg["eval_file"])  # 仅记录规模；eval 指标在 Phase 4 接入
+        eval_rows = build(cfg["eval_file"])
 
     # ---------- 模型 + LoRA ----------
     log_info({"stage": "load_model"})
@@ -196,6 +197,7 @@ def main(argv: list[str]) -> int:
     wd = float(cfg.get("weight_decay") or 0.0)
     warmup_ratio = float(cfg.get("warmup_ratio") or 0.0)
     save_steps = max(1, int(cfg.get("save_steps") or 20))
+    eval_steps = max(1, int(cfg.get("eval_steps") or save_steps))
     seed = int(cfg.get("seed") or 42)
     output_dir = cfg["output_dir"]
     os.makedirs(output_dir, exist_ok=True)
@@ -205,6 +207,29 @@ def main(argv: list[str]) -> int:
         log_info({"stage": "failed", "error": "没有可训练参数（LoRA 注入失败）"})
         return 7
     optimizer = torch.optim.AdamW(params, lr=base_lr, weight_decay=wd)
+
+    def evaluate(step: int) -> None:
+        """在验证集上算真实 loss；关闭梯度，不改变模型状态。"""
+        if not eval_rows:
+            return
+        model.eval()
+        total = 0.0
+        count = 0
+        with torch.no_grad():
+            for start in range(0, len(eval_rows), batch):
+                rows = eval_rows[start : start + batch]
+                if not rows:
+                    continue
+                input_ids = torch.tensor([r["input_ids"] for r in rows], dtype=torch.long, device=device)
+                attention = torch.tensor([r["attention_mask"] for r in rows], dtype=torch.long, device=device)
+                labels = torch.tensor([r["labels"] for r in rows], dtype=torch.long, device=device)
+                with torch.autocast(device_type="cuda", dtype=torch_dtype, enabled=cuda):
+                    out = model(input_ids=input_ids, attention_mask=attention, labels=labels)
+                total += float(out.loss.detach()) * len(rows)
+                count += len(rows)
+        model.train()
+        if count > 0:
+            log_metric({"step": step, "eval_loss": round(total / count, 6), "samples": count})
 
     steps_per_epoch = max(1, math.ceil(len(train_rows) / (batch * accum)))
     total_steps = max(1, int(steps_per_epoch * math.ceil(epochs)))
@@ -277,6 +302,9 @@ def main(argv: list[str]) -> int:
                 acc_loss = 0.0
                 acc_count = 0
 
+                if global_step % eval_steps == 0:
+                    evaluate(global_step)
+
                 if global_step % save_steps == 0:
                     ckpt = os.path.join(output_dir, f"checkpoint-{global_step}")
                     os.makedirs(ckpt, exist_ok=True)
@@ -289,6 +317,8 @@ def main(argv: list[str]) -> int:
         if global_step >= total_steps:
             break
 
+    if eval_rows and global_step % eval_steps != 0:
+        evaluate(global_step)
     log_info({"stage": "train_done", "steps": global_step, "elapsed": round(time.time() - started, 1)})
 
     adapter_dir = os.path.join(output_dir, "adapter")

@@ -6,8 +6,10 @@ import { FtError, canTransition } from '@ft/protocol';
 import type { Db } from '../store/driver.js';
 import {
   configRepo,
+  datasetRepo,
   datasetVersionRepo,
   environmentRepo,
+  experimentRepo,
   modelRepo,
   taskRepo,
   taskWriteRepo,
@@ -36,7 +38,7 @@ export interface CreateTaskInput {
 
 export interface TaskDetail {
   task: TaskDTO;
-  metrics: { step: number; loss: number | null; lr: number | null; epoch: number | null; gpu_util: number | null; gpu_mem_mb: number | null }[];
+  metrics: import('../store/repos.js').MetricRow[];
   checkpoints: { id: string; step: number; path: string; size_bytes: number | null; kind: string; resumable: number }[];
   logTail: string[];
 }
@@ -289,11 +291,25 @@ export class TaskManager {
 
     switch (event) {
       case 'training_progress': {
-        const p = payload as { step?: number; total_steps?: number; loss?: number; lr?: number; epoch?: number; gpu_mem_mb?: number; gpu_util?: number };
-        if (typeof p.step === 'number' && p.step > 0) {
+        const p = payload as {
+          step?: number;
+          total_steps?: number;
+          loss?: number;
+          eval_loss?: number;
+          lr?: number;
+          epoch?: number;
+          gpu_mem_mb?: number;
+          gpu_util?: number;
+        };
+        if (
+          typeof p.step === 'number' &&
+          p.step > 0 &&
+          (typeof p.loss === 'number' || typeof p.eval_loss === 'number')
+        ) {
           taskWriteRepo.insertMetric(this.db, taskId, {
             step: p.step,
             loss: typeof p.loss === 'number' ? p.loss : null,
+            evalLoss: typeof p.eval_loss === 'number' ? p.eval_loss : null,
             lr: typeof p.lr === 'number' ? p.lr : null,
             epoch: typeof p.epoch === 'number' ? p.epoch : null,
             gpuUtil: typeof p.gpu_util === 'number' ? p.gpu_util : null,
@@ -322,7 +338,10 @@ export class TaskManager {
         break;
       }
       case 'task_completed': {
-        if (row.state === 'RUNNING' || row.state === 'CHECKPOINTING') this.transition(row, 'COMPLETED');
+        if (row.state === 'RUNNING' || row.state === 'CHECKPOINTING') {
+          this.transition(row, 'COMPLETED');
+          this.archiveExperiment(taskId);
+        }
         break;
       }
       case 'task_failed': {
@@ -345,6 +364,55 @@ export class TaskManager {
       default:
         break;
     }
+  }
+
+  /**
+   * 训练完成后归档实验：完整配置 + 环境快照 + 数据集版本 + 指标。
+   * 基于真实落库的数据计算 final/best loss，不从事件里猜。
+   */
+  private archiveExperiment(taskId: string): void {
+    const existing = experimentRepo.getByTask(this.db, taskId);
+    if (existing) return;
+    const row = this.requireTask(taskId);
+    const metrics = taskWriteRepo.metrics(this.db, taskId);
+    const finalLoss = [...metrics].reverse().find((m) => typeof m.loss === 'number')?.loss ?? null;
+    const bestEval = metrics
+      .map((m) => m.eval_loss)
+      .filter((v): v is number => typeof v === 'number');
+    const bestEvalLoss = bestEval.length ? Math.min(...bestEval) : null;
+
+    const env = row.environment_id ? environmentRepo.get(this.db, row.environment_id) : undefined;
+    const rp = env ? this.providers.probeOf(env.runtime_id) : null;
+    const version = row.dataset_version_id ? datasetVersionRepo.get(this.db, row.dataset_version_id) : undefined;
+    const dataset = version ? datasetRepo.get(this.db, version.dataset_id) : undefined;
+
+    const snapshot = {
+      environmentId: env?.id ?? null,
+      runtimeId: env?.runtime_id ?? null,
+      pythonVersion: env?.python_version ?? null,
+      manager: env?.manager ?? null,
+      deps: env?.deps_json ? JSON.parse(env.deps_json) : {},
+      gpu: rp?.gpu ?? null,
+      torch: rp?.torch ?? null,
+      probedAt: rp?.probedAt ?? null,
+      datasetVersionId: version?.id ?? null,
+      datasetChecksum: version?.checksum ?? null,
+      datasetPath: dataset?.path ?? null,
+      outputPath: safeJoin(this.paths.tasksDir, taskId, 'output'),
+    };
+
+    const id = experimentRepo.create(this.db, {
+      taskId,
+      configId: row.config_id,
+      snapshot,
+      datasetVersionId: version?.id ?? null,
+      modelId: row.model_id,
+      finalLoss,
+      bestEvalLoss,
+      notes: dataset ? `dataset: ${dataset.name}` : undefined,
+    });
+    log.info('experiment archived', { id, taskId, finalLoss, bestEvalLoss });
+    this.bus.emit('experiment_created', { experimentId: id, taskId }, taskId);
   }
 
   private appendLog(logPath: string | null, line: string): void {

@@ -53,6 +53,7 @@ async function createAndStart(): Promise<void> {
           seed: 42,
           loggingSteps: 1,
           saveSteps: 10,
+          evalSteps: 5,
           saveTotalLimit: 2,
           dtype: 'bfloat16',
           gradCheckpoint: gradCheckpoint.value,

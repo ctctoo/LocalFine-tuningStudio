@@ -420,6 +420,16 @@ export const modelRepo = {
   },
 };
 
+export interface MetricRow {
+  step: number;
+  loss: number | null;
+  eval_loss: number | null;
+  lr: number | null;
+  epoch: number | null;
+  gpu_util: number | null;
+  gpu_mem_mb: number | null;
+}
+
 /* ------------------------------ dataset helpers ------------------------------ */
 
 export interface DatasetDetailRow extends DatasetRow {
@@ -661,14 +671,19 @@ export const taskWriteRepo = {
     db.run(
       `INSERT INTO training_metrics (task_id, step, epoch, loss, eval_loss, lr, speed, gpu_util, gpu_mem_mb, ts)
        VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
-       ON CONFLICT(task_id, step) DO UPDATE SET loss = excluded.loss, lr = excluded.lr, epoch = excluded.epoch,
-         gpu_util = excluded.gpu_util, gpu_mem_mb = excluded.gpu_mem_mb`,
+       ON CONFLICT(task_id, step) DO UPDATE SET
+         loss = COALESCE(excluded.loss, training_metrics.loss),
+         eval_loss = COALESCE(excluded.eval_loss, training_metrics.eval_loss),
+         lr = COALESCE(excluded.lr, training_metrics.lr),
+         epoch = COALESCE(excluded.epoch, training_metrics.epoch),
+         gpu_util = COALESCE(excluded.gpu_util, training_metrics.gpu_util),
+         gpu_mem_mb = COALESCE(excluded.gpu_mem_mb, training_metrics.gpu_mem_mb)`,
       [id, m.step, m.epoch ?? null, m.loss ?? null, m.evalLoss ?? null, m.lr ?? null, m.gpuUtil ?? null, m.gpuMem ?? null, now()],
     );
   },
-  metrics(db: Db, id: string, limit = 2000): { step: number; loss: number | null; lr: number | null; epoch: number | null; gpu_util: number | null; gpu_mem_mb: number | null }[] {
-    return db.all(
-      `SELECT step, loss, lr, epoch, gpu_util, gpu_mem_mb FROM training_metrics WHERE task_id = ? ORDER BY step ASC LIMIT ?`,
+  metrics(db: Db, id: string, limit = 2000): MetricRow[] {
+    return db.all<MetricRow>(
+      `SELECT step, loss, eval_loss, lr, epoch, gpu_util, gpu_mem_mb FROM training_metrics WHERE task_id = ? ORDER BY step ASC LIMIT ?`,
       [id, limit],
     );
   },
@@ -707,7 +722,68 @@ export const configRepo = {
     );
     return id;
   },
-  get(db: Db, id: string): { base_json: string; lora_json: string | null; quant_json: string | null; method: string; engine: string } | undefined {
-    return db.get('SELECT base_json, lora_json, quant_json, method, engine FROM training_configs WHERE id = ?', [id]);
+  get(db: Db, id: string): { base_json: string; lora_json: string | null; quant_json: string | null; method: string; engine: string; preset: string } | undefined {
+    return db.get(
+      'SELECT base_json, lora_json, quant_json, method, engine, preset FROM training_configs WHERE id = ?',
+      [id],
+    );
+  },
+};
+
+/* ------------------------------ experiments --------------------------------- */
+
+export interface ExperimentRow {
+  id: string;
+  task_id: string;
+  config_id: string | null;
+  environment_snapshot_json: string | null;
+  dataset_version_id: string | null;
+  model_id: string | null;
+  final_loss: number | null;
+  best_eval_loss: number | null;
+  notes: string | null;
+  created_at: string;
+}
+
+export const experimentRepo = {
+  create(
+    db: Db,
+    input: {
+      taskId: string;
+      configId: string | null;
+      snapshot: unknown;
+      datasetVersionId: string | null;
+      modelId: string | null;
+      finalLoss: number | null;
+      bestEvalLoss: number | null;
+      notes?: string;
+    },
+  ): string {
+    const existing = db.get<{ id: string }>('SELECT id FROM experiment_records WHERE task_id = ?', [input.taskId]);
+    if (existing) return existing.id;
+    const id = newId('exp');
+    db.run(
+      `INSERT INTO experiment_records (id, task_id, config_id, environment_snapshot_json, dataset_version_id, model_id, final_loss, best_eval_loss, notes, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        input.taskId,
+        input.configId,
+        JSON.stringify(input.snapshot),
+        input.datasetVersionId,
+        input.modelId,
+        input.finalLoss,
+        input.bestEvalLoss,
+        input.notes ?? null,
+        now(),
+      ],
+    );
+    return id;
+  },
+  list(db: Db, limit = 100): ExperimentRow[] {
+    return db.all<ExperimentRow>('SELECT * FROM experiment_records ORDER BY created_at DESC LIMIT ?', [limit]);
+  },
+  getByTask(db: Db, taskId: string): ExperimentRow | undefined {
+    return db.get<ExperimentRow>('SELECT * FROM experiment_records WHERE task_id = ?', [taskId]);
   },
 };

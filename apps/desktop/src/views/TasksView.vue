@@ -12,6 +12,7 @@ import { TASK_STATE_META, formatTime } from '@/utils/format';
 interface Metric {
   step: number;
   loss: number | null;
+  eval_loss: number | null;
   lr: number | null;
   epoch: number | null;
   gpu_mem_mb: number | null;
@@ -64,6 +65,18 @@ async function refresh(id: string): Promise<void> {
   }
 }
 
+async function exportAdapter(id: string): Promise<void> {
+  busy.value = true;
+  try {
+    const data = await api<{ exportPath: string; files: unknown[] }>(`/api/tasks/${id}/export`, { method: 'POST' });
+    ui.toast('ok', `已导出 ${data.files.length} 个文件`, data.exportPath);
+  } catch (e) {
+    ui.toast('bad', '导出失败', (e as Error).message);
+  } finally {
+    busy.value = false;
+  }
+}
+
 async function stopTask(id: string): Promise<void> {
   busy.value = true;
   try {
@@ -78,23 +91,26 @@ async function stopTask(id: string): Promise<void> {
   }
 }
 
-const spark = computed(() => {
-  const m = (detail.value?.metrics ?? []).filter((x) => x.loss !== null);
-  if (m.length < 2) return null;
+const chart = computed(() => {
+  const all = detail.value?.metrics ?? [];
+  const train = all.filter((x) => x.loss !== null);
+  const evalPoints = all.filter((x) => x.eval_loss !== null);
+  if (train.length < 2 && evalPoints.length < 2) return null;
   const w = 520;
   const h = 90;
-  const losses = m.map((x) => x.loss as number);
-  const min = Math.min(...losses);
-  const max = Math.max(...losses);
+  const values = [...train.map((x) => x.loss as number), ...evalPoints.map((x) => x.eval_loss as number)];
+  const min = Math.min(...values);
+  const max = Math.max(...values);
   const span = max - min || 1;
-  const points = m
-    .map((x, i) => {
-      const px = (i / (m.length - 1)) * w;
-      const py = h - ((x.loss! - min) / span) * (h - 8) - 4;
-      return `${px.toFixed(1)},${py.toFixed(1)}`;
-    })
-    .join(' ');
-  return { w, h, points, min, max, count: m.length };
+  const path = (rows: Metric[], key: 'loss' | 'eval_loss') =>
+    rows
+      .map((x, i) => {
+        const px = rows.length > 1 ? (i / (rows.length - 1)) * w : w / 2;
+        const py = h - ((x[key]! - min) / span) * (h - 8) - 4;
+        return `${px.toFixed(1)},${py.toFixed(1)}`;
+      })
+      .join(' ');
+  return { w, h, min, max, train: path(train, 'loss'), eval: path(evalPoints, 'eval_loss'), count: train.length };
 });
 
 const lastLoss = computed(() => {
@@ -149,6 +165,14 @@ const lastLoss = computed(() => {
         >
           <template #actions>
             <button
+              v-if="detail.task.state === 'COMPLETED'"
+              class="ft-btn text-2xs"
+              :disabled="busy"
+              @click="exportAdapter(detail.task.id)"
+            >
+              导出 Adapter
+            </button>
+            <button
               v-if="detail.task.state === 'RUNNING' || detail.task.state === 'CHECKPOINTING'"
               class="ft-btn text-2xs text-bad"
               :disabled="busy"
@@ -171,13 +195,18 @@ const lastLoss = computed(() => {
             </div>
             <div class="text-right text-2xs text-muted">
               <div>step {{ detail.task.currentStep }} / {{ detail.task.totalSteps }}</div>
-              <div v-if="spark" class="font-mono">{{ spark.min.toFixed(3) }} ~ {{ spark.max.toFixed(3) }}</div>
+              <div v-if="chart" class="font-mono">{{ chart.min.toFixed(3) }} ~ {{ chart.max.toFixed(3) }}</div>
             </div>
           </div>
 
-          <div v-if="spark" class="rounded border border-line bg-surface p-2">
-            <svg :viewBox="`0 0 ${spark.w} ${spark.h}`" class="h-[90px] w-full" preserveAspectRatio="none">
-              <polyline :points="spark.points" fill="none" stroke="rgb(var(--ft-accent))" stroke-width="1.6" />
+          <div v-if="chart" class="rounded border border-line bg-surface p-2">
+            <div class="mb-1 flex items-center gap-3 text-[10px] text-muted">
+              <span class="flex items-center gap-1"><span class="h-[2px] w-3 bg-accent" />train loss</span>
+              <span class="flex items-center gap-1"><span class="h-[2px] w-3 bg-ok" />eval loss</span>
+            </div>
+            <svg :viewBox="`0 0 ${chart.w} ${chart.h}`" class="h-[90px] w-full" preserveAspectRatio="none">
+              <polyline :points="chart.train" fill="none" stroke="rgb(var(--ft-accent))" stroke-width="1.6" />
+              <polyline :points="chart.eval" fill="none" stroke="rgb(var(--ft-ok))" stroke-width="1.6" stroke-dasharray="4 3" />
             </svg>
           </div>
           <p v-else class="py-4 text-center text-2xs text-muted">指标点不足，暂无曲线</p>

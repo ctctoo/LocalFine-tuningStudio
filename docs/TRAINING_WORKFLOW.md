@@ -251,8 +251,6 @@ Adapter 与合并后的完整模型是两类对象，分别管理。**当前版�
 
 ## 12. 尚未实现
 
-- eval loss / 批量评估（当前只算 train loss）
 - QLoRA（缺 bitsandbytes，未实测）
-- Adapter 合并为完整模型、safetensors 导出（Phase 4）
-- 实验参数对比（Phase 4）
+- Adapter 合并为完整模型、自定义 Prompt 回答对比、测试集批量评估
 - Tauri 桌面壳打包（需 Rust + MSVC，本机工具链缺失；当前以 Core 托管前端运行）

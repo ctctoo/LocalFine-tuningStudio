@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { HostConfig } from '../config.js';
@@ -7,12 +8,23 @@ import type { ProbeService } from '../probes/index.js';
 import type { ProviderRegistry } from '../providers/registry.js';
 import type { EnvironmentManager } from '../env/manager.js';
 import type { WorkerSupervisor } from '../ipc/supervisor.js';
-import { FtError, capabilityOf, type ProbeReport } from '@ft/protocol';
-import { datasetRepo, environmentRepo, toDatasetDTO, toEnvironmentDTO, taskRepo, toTaskDTO } from '../store/repos.js';
+import { FtError, capabilityOf, type ExperimentRecordDTO, type ProbeReport } from '@ft/protocol';
+import {
+  configRepo,
+  datasetRepo,
+  environmentRepo,
+  experimentRepo,
+  modelRepo,
+  toDatasetDTO,
+  toEnvironmentDTO,
+  taskRepo,
+  toTaskDTO,
+} from '../store/repos.js';
 import type { DatasetService, ModelService } from '../datasets/service.js';
 import type { TaskManager } from '../tasks/manager.js';
 import { currentSchemaVersion } from '../store/migrate.js';
 import type { Router } from './router.js';
+import { safeJoin } from '../util/paths.js';
 import { readJsonBody } from './router.js';
 import { createLogger } from '../logger.js';
 
@@ -143,6 +155,13 @@ export function registerRoutes(router: Router, ctx: CoreContext): void {
       const env = await ctx.supervisor.request('ping', {}, { timeoutMs: 10_000, expect: ['worker_pong'] });
       return { pong: env.payload };
     })
+    /* --------------------------------- 实验记录 -------------------------------- */
+    .add('GET', '/api/experiments', () => ({ experiments: listExperiments(ctx) }))
+    .add('GET', '/api/experiments/:id', ({ params }) => {
+      const exp = listExperiments(ctx).find((e) => e.id === params.id);
+      if (!exp) throw new FtError('FT_E9002', `实验不存在: ${params.id}`);
+      return { experiment: exp };
+    })
     /* ---------------------------------- 模型 ---------------------------------- */
     .add('GET', '/api/models', () => ({ models: ctx.models.list() }))
     .add('POST', '/api/models/import', ({ body }) => {
@@ -225,6 +244,43 @@ export function registerRoutes(router: Router, ctx: CoreContext): void {
       return { task: await ctx.tasks.stop(params.id as string, mode) };
     })
     .add('POST', '/api/tasks/:id/resume', async ({ params }) => ({ task: await ctx.tasks.resume(params.id as string) }))
+    .add('POST', '/api/tasks/:id/export', ({ params }) => {
+      const id = params.id as string;
+      const task = ctx.tasks.detail(id).task;
+      const source = safeJoin(ctx.config.paths.tasksDir, id, 'output', 'adapter');
+      if (!fs.existsSync(source)) {
+        throw new FtError('FT_E2003', '没有可导出的 Adapter', '训练完成后会在 output/adapter 生成权重');
+      }
+      const dest = safeJoin(ctx.config.paths.exportsDir, id, 'adapter');
+      fs.mkdirSync(dest, { recursive: true });
+      fs.cpSync(source, dest, { recursive: true, force: true });
+
+      const files = fs
+        .readdirSync(dest, { withFileTypes: true })
+        .filter((e) => e.isFile())
+        .map((e) => {
+          const full = path.join(dest, e.name);
+          const bytes = fs.readFileSync(full);
+          return {
+            name: e.name,
+            sizeBytes: bytes.length,
+            sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+          };
+        });
+
+      const manifest = {
+        taskId: id,
+        state: task.state,
+        exportedAt: new Date().toISOString(),
+        source,
+        destination: dest,
+        files,
+        note: '仅导出 LoRA Adapter；与基础模型合并为完整模型尚未实现（Phase 4 后续）',
+      };
+      const manifestPath = safeJoin(ctx.config.paths.exportsDir, id, 'manifest.json');
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+      return { exportPath: dest, manifestPath, files };
+    })
     .add('GET', '/api/tasks/:id', ({ params }) => ctx.tasks.detail(params.id as string))
     .add('GET', '/api/tasks', ({ query }) => {
       const limit = Number(query.get('limit') ?? 100);
@@ -240,6 +296,49 @@ export function registerRoutes(router: Router, ctx: CoreContext): void {
         matrix: runtime.capabilityMatrix,
       };
     });
+}
+
+
+function listExperiments(ctx: CoreContext): ExperimentRecordDTO[] {
+  return experimentRepo.list(ctx.db).map((row) => {
+    const config = row.config_id ? configRepo.get(ctx.db, row.config_id) : undefined;
+    const model = row.model_id ? modelRepo.get(ctx.db, row.model_id) : undefined;
+    const env = environmentRepo.get(ctx.db, JSON.parse(row.environment_snapshot_json ?? '{}').environmentId ?? '');
+    const version = row.dataset_version_id
+      ? ctx.db.get<{ dataset_id: string }>('SELECT dataset_id FROM dataset_versions WHERE id = ?', [row.dataset_version_id])
+      : undefined;
+    const dataset = version ? datasetRepo.get(ctx.db, version.dataset_id) : undefined;
+
+    let parsed: Record<string, unknown> = {};
+    if (config) {
+      try {
+        parsed = {
+          base: JSON.parse(config.base_json),
+          lora: config.lora_json ? JSON.parse(config.lora_json) : null,
+          quant: config.quant_json ? JSON.parse(config.quant_json) : null,
+        };
+      } catch {
+        parsed = {};
+      }
+    }
+
+    return {
+      id: row.id,
+      taskId: row.task_id,
+      createdAt: row.created_at,
+      modelName: model?.name ?? null,
+      datasetName: dataset?.name ?? null,
+      environmentName: env?.name ?? null,
+      runtimeId: env?.runtime_id ?? null,
+      method: config?.method ?? 'unknown',
+      preset: config?.preset ?? 'custom',
+      engine: config?.engine ?? 'unknown',
+      config: parsed,
+      finalLoss: row.final_loss,
+      bestEvalLoss: row.best_eval_loss,
+      notes: row.notes,
+    };
+  });
 }
 
 function resolveProvider(ctx: CoreContext, b: { runtimeId?: string; environmentId?: string }) {

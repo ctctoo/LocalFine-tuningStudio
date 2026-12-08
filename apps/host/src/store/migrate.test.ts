@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Db } from './driver.js';
 import { currentSchemaVersion, loadMigrations, runMigrations } from './migrate.js';
-import { environmentRepo, toEnvironmentDTO } from './repos.js';
+import { environmentRepo, taskWriteRepo, toEnvironmentDTO } from './repos.js';
 import { canTransition, IllegalTransitionError } from '@ft/protocol';
 
 function freshDb(): Db {
@@ -112,5 +112,27 @@ describe('任务状态机', () => {
     expect(canTransition('COMPLETED', 'RUNNING')).toBe(false);
     expect(canTransition('RUNNING', 'RUNNING')).toBe(false);
     expect(new IllegalTransitionError('RUNNING', 'CREATED').message).toContain('非法');
+  });
+});
+
+describe('训练指标 upsert', () => {
+  it('同一 step 的 train 与 eval 事件互不覆盖', () => {
+    const db = freshDb();
+    runMigrations(db);
+    db.run(
+      `INSERT INTO training_tasks (id, state, created_at, updated_at) VALUES ('t1','COMPLETED',?,?)`,
+      [new Date().toISOString(), new Date().toISOString()],
+    );
+
+    taskWriteRepo.insertMetric(db, 't1', { step: 4, loss: 6.25, lr: 0.0005 });
+    taskWriteRepo.insertMetric(db, 't1', { step: 4, evalLoss: 6.20 });
+
+    const row = db.get<{ loss: number; eval_loss: number }>(
+      'SELECT loss, eval_loss FROM training_metrics WHERE task_id = ? AND step = 4',
+      ['t1'],
+    );
+    expect(row?.loss).toBeCloseTo(6.25, 6);
+    expect(row?.eval_loss).toBeCloseTo(6.2, 6);
+    db.close();
   });
 });
