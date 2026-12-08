@@ -106,6 +106,16 @@ POST /api/models/import  {"path":"/home/chan/models/Qwen2.5-7B","distro":"Ubuntu
 系统通过 `\\wsl.localhost\<distro>\...` 只读映射解析文件，数据库保存 Linux 路径，
 训练时直接在该路径上执行。LoRA adapter 目录（只有 `adapter_config.json`、没有 `config.json`）同样可导入。
 
+**魔搭（ModelScope）下载的目录**可以直接填仓库级路径，系统会自动下潜：
+
+```
+/home/chan/pytorch/model/Qwen--Qwen3.5-0.8B          → 自动进入 snapshots/master
+~/.cache/modelscope/hub/models/Qwen/Qwen3.5-0.8B     → ~ 按运行时 $HOME 展开
+```
+
+多模态模型的 `hidden_size` / `num_hidden_layers` 等位于 `config.json` 的 `text_config` 下，
+导入时会一并读取并提示"训练将只微调文本部分"。
+
 系统实际读取的内容：
 
 - `config.json` → 架构、hidden_size、层数、vocab、dtype、量化配置

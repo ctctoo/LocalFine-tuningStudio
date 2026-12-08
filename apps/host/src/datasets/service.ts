@@ -26,6 +26,7 @@ import {
 } from '../store/repos.js';
 import type { AppPaths } from '../util/paths.js';
 import type { ProviderRegistry } from '../providers/registry.js';
+import type { RuntimeProvider } from '../providers/types.js';
 import { safeJoin } from '../util/paths.js';
 import type { EventBus } from '../events/bus.js';
 import { createLogger } from '../logger.js';
@@ -125,8 +126,23 @@ export class ModelService {
   }
 
   /** 导入 = 真实读取目录内容后落库；不复制权重文件（模型可能几十 GB）。 */
-  import(input: { path: string; name?: string; runtimeId?: string; distro?: string }): ModelDetailDTO {
-    const raw = input.path.trim().replace(/^"|"$/g, '');
+  async import(input: { path: string; name?: string; runtimeId?: string; distro?: string }): Promise<ModelDetailDTO> {
+    let raw = input.path.trim().replace(/^"|"$/g, '');
+    // ~ 展开：用户常直接粘贴 ~/.cache/modelscope/... ，宿主侧没有 shell 帮你展开。
+    // 用 runtime 内真实 $HOME 替换，避免猜成 C://Users//xxx。
+    if (raw === '~' || raw.startsWith('~/')) {
+      let probeProvider = input.runtimeId ? this.providers?.get(input.runtimeId) : undefined;
+      if (!probeProvider && input.distro) probeProvider = this.providers?.ensureWsl(input.distro);
+      if (!probeProvider) probeProvider = this.providers?.list().find((p) => p.kind === 'wsl');
+      if (!probeProvider) {
+        throw new FtError('FT_E1201', '路径以 ~ 开头，但没有可用的运行时来解析 $HOME', '请填写绝对路径或指定 WSL 发行版');
+      }
+      const home = await this.resolveHome(probeProvider);
+      if (!home) {
+        throw new FtError('FT_E1203', '无法在运行时内解析 $HOME', '请改用绝对路径（如 /home/<user>/...）');
+      }
+      raw = home + raw.slice(1);
+    }
     const isLinux = raw.startsWith('/');
     let fsDir: string | undefined;
     let normalized = raw;
@@ -194,9 +210,22 @@ export class ModelService {
     return detail;
   }
 
-  reimport(id: string): ModelDetailDTO {
+  async reimport(id: string): Promise<ModelDetailDTO> {
     const existing = this.get(id);
     return this.import({ path: existing.path, name: existing.name });
+  }
+
+  /** 优先用已缓存的 probe；没有则现场执行一次真实探测，不猜测。 */
+  private async resolveHome(provider: RuntimeProvider): Promise<string | null> {
+    const cached = this.providers?.probeOf(provider.id)?.home;
+    if (cached) return cached;
+    try {
+      const r = await provider.exec({ command: 'sh', args: ['-c', 'printf %s "$HOME"'], timeoutMs: 15_000 });
+      const home = r.exitCode === 0 ? r.stdout.trim() : '';
+      return home && home.startsWith('/') ? home : null;
+    } catch {
+      return null;
+    }
   }
 
   remove(id: string): void {

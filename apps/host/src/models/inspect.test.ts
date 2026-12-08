@@ -163,3 +163,38 @@ describe('双路径与 adapter 目录', () => {
     expect(x.adapter?.r).toBe(8);
   });
 });
+
+describe('ModelScope 快照目录与多模态配置', () => {
+  it('指向仓库级目录时自动下潜到 snapshots/master', () => {
+    const repo = path.join(dir, 'Qwen--MS--demo');
+    const snap = path.join(repo, 'snapshots', 'master');
+    fs.mkdirSync(snap, { recursive: true });
+    fs.writeFileSync(path.join(snap, 'config.json'), JSON.stringify({ architectures: ['Qwen2ForCausalLM'], hidden_size: 64 }));
+    fs.writeFileSync(path.join(snap, 'model.safetensors'), Buffer.alloc(8));
+    fs.writeFileSync(path.join(snap, 'tokenizer.json'), '{}');
+
+    const info = inspectModelDir(repo);
+    expect(info.path).toBe(repo);
+    expect(info.architecture).toBe('Qwen2ForCausalLM');
+    expect(info.warnings.some((w) => w.includes('snapshots'))).toBe(true);
+  });
+
+  it('结构参数在 text_config 下时也能读出（多模态模型）', () => {
+    const root = path.join(dir, 'ms-vl');
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({
+      architectures: ['Qwen3_5ForConditionalGeneration'],
+      model_type: 'qwen3_5',
+      text_config: { hidden_size: 1024, num_hidden_layers: 24, vocab_size: 248320, intermediate_size: 3584, dtype: 'bfloat16' },
+    }));
+    fs.writeFileSync(path.join(root, 'model.safetensors'), Buffer.alloc(8));
+    fs.writeFileSync(path.join(root, 'tokenizer.json'), '{}');
+
+    const info = inspectModelDir(root);
+    expect(info.hiddenSize).toBe(1024);
+    expect(info.numLayers).toBe(24);
+    expect(info.vocabSize).toBe(248320);
+    expect(info.dtype).toBe('bfloat16');
+    expect(info.warnings.some((w) => w.includes('text_config'))).toBe(true);
+  });
+});

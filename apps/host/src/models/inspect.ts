@@ -65,16 +65,119 @@ function classifyFile(name: string): ModelFileInfo['kind'] {
 }
 
 /**
+ * 定位模型根目录。
+ *
+ * 用户常指向"仓库级"目录而不是真正含 config.json 的那层，典型两种：
+ *   1. ModelScope：`Qwen--Qwen3.5-0.8B/snapshots/master/`（还会再套 revisions/<sha>）
+ *   2. HuggingFace：`models--org--name/snapshots/<sha>/`
+ * 这里向下探最多 3 层，只认**存在 config.json / adapter_config.json** 的目录；
+ * 多个候选时优先 snapshots 下的 `master`/`main`，否则取最新修改的那个。
+ * 找不到就原样返回，由调用方报"缺少 config.json"，不猜测、不静默兜底。
+ */
+function resolveModelRoot(fsDir: string, runtimePath: string): {
+  fsDir: string;
+  runtimePath: string;
+  descended: string[];
+} {
+  const hasModelFiles = (d: string): boolean => {
+    try {
+      const names = new Set(fs.readdirSync(d));
+      return names.has('config.json') || names.has('adapter_config.json');
+    } catch {
+      return false;
+    }
+  };
+  const join = (base: string, seg: string): string =>
+    base.includes('\\') ? path.win32.join(base, seg) : path.posix.join(base, seg);
+  const joinRuntime = (base: string, seg: string): string =>
+    base.includes('\\') ? base : path.posix.join(base, seg);
+
+  let curFs = fsDir;
+  let curRuntime = runtimePath;
+  const descended: string[] = [];
+
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (hasModelFiles(curFs)) break;
+    let children: string[];
+    try {
+      children = fs
+        .readdirSync(curFs, { withFileTypes: true })
+        .filter((e) => e.isDirectory())
+        .map((e) => e.name);
+    } catch {
+      break;
+    }
+    if (children.length === 0) break;
+
+    // 关键路径优先：snapshots / hub / models
+    let pick: string | null = null;
+    if (children.includes('snapshots')) {
+      // snapshots/<rev>：优先 master，否则按修改时间取最新
+      const snapsFs = join(curFs, 'snapshots');
+      const revs = safeSubdirs(snapsFs);
+      if (revs.length > 0) {
+        const preferred = revs.find((r) => r === 'master' || r === 'main') ?? latestByMtime(snapsFs, revs);
+        curFs = join(join(curFs, 'snapshots'), preferred);
+        curRuntime = joinRuntime(joinRuntime(curRuntime, 'snapshots'), preferred);
+        descended.push('snapshots', preferred);
+        continue;
+      }
+    }
+    if (children.includes('hub')) {
+      pick = 'hub';
+    } else if (children.length === 1) {
+      pick = children[0] ?? null;
+    }
+    if (!pick) break;
+    curFs = join(curFs, pick);
+    curRuntime = joinRuntime(curRuntime, pick);
+    descended.push(pick);
+  }
+
+  return { fsDir: curFs, runtimePath: curRuntime, descended };
+}
+
+function safeSubdirs(dir: string): string[] {
+  try {
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() || e.isSymbolicLink())
+      .map((e) => e.name);
+  } catch {
+    return [];
+  }
+}
+
+function latestByMtime(dir: string, names: string[]): string {
+  let best = names[0] ?? '';
+  let bestTime = -1;
+  for (const name of names) {
+    try {
+      const t = fs.statSync(path.join(dir, name)).mtimeMs;
+      if (t > bestTime) {
+        bestTime = t;
+        best = name;
+      }
+    } catch {
+      // 忽略不可读项
+    }
+  }
+  return best;
+}
+
+/**
  * 检查目录是否为可用的 Hugging Face 模型目录。
  * 原则：只根据**文件内容**判断，不靠目录名猜；信息缺失就报缺失，不补齐默认值。
  */
 export function inspectModelDir(inputPath: string, fsDir?: string): ModelInspection {
   // inputPath 是 runtime 视角路径（如 /home/chan/...），存库并用于训练；
   // fsDir 是宿主可读路径（WSL → \\wsl.localhost\\Distro\\...），仅用于静态读取。
-  const dir = fsDir ?? path.resolve(inputPath);
-  if (!fs.existsSync(dir)) throw new FtError('FT_E4001', `目录不存在: ${dir}`, inputPath);
+  const resolved = resolveModelRoot(fsDir ?? path.resolve(inputPath), inputPath);
+  const dir = resolved.fsDir;
+  const dirRuntime = resolved.runtimePath;
+  if (!fs.existsSync(dir)) throw new FtError('FT_E4001', `目录不存在: ${dir}`, dirRuntime);
   const stat = fs.statSync(dir);
-  if (!stat.isDirectory()) throw new FtError('FT_E4001', `不是目录: ${dir}`, inputPath);
+  if (!stat.isDirectory()) throw new FtError('FT_E4001', `不是目录: ${dir}`, dirRuntime);
 
   // UNC/9p 下符号链接的 Dirent.isFile() 为 false，但目标可读；放宽到"非目录"
   const entries = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => !d.isDirectory());
@@ -85,6 +188,9 @@ export function inspectModelDir(inputPath: string, fsDir?: string): ModelInspect
 
   const names = new Set(entries.map((e) => e.name));
   const warnings: string[] = [];
+  if (resolved.descended.length > 0) {
+    warnings.push(`已自动进入子目录定位模型：${resolved.descended.join(' / ')}`);
+  }
 
   const configPath = path.join(dir, 'config.json');
   const hasConfig = names.has('config.json');
@@ -140,14 +246,21 @@ export function inspectModelDir(inputPath: string, fsDir?: string): ModelInspect
     }
   }
 
-  const hiddenSize = asNumber(config.hidden_size) ?? asNumber(config.n_embd) ?? asNumber(config.d_model);
-  const numLayers =
-    asNumber(config.num_hidden_layers) ?? asNumber(config.n_layer) ?? asNumber(config.num_layers) ?? asNumber(config.n_layers);
-  const vocabSize = asNumber(config.vocab_size);
-  const intermediateSize =
-    asNumber(config.intermediate_size) ?? asNumber(config.ffn_dim) ?? asNumber(config.n_inner) ?? null;
+  // 多模态模型的文本结构在 text_config / llm_config 下（如 Qwen3.5、Qwen2-VL）
+  const textCfg = (config.text_config ?? config.llm_config ?? {}) as Record<string, unknown>;
+  const struct = Object.keys(textCfg).length > 0 ? { ...config, ...textCfg } : config;
+  if (Object.keys(textCfg).length > 0 && config.hidden_size === undefined) {
+    warnings.push('结构参数来自 text_config（多模态模型），训练将只微调文本部分');
+  }
 
-  const dtype = normalizeDtype(config.torch_dtype);
+  const hiddenSize = asNumber(struct.hidden_size) ?? asNumber(struct.n_embd) ?? asNumber(struct.d_model);
+  const numLayers =
+    asNumber(struct.num_hidden_layers) ?? asNumber(struct.n_layer) ?? asNumber(struct.num_layers) ?? asNumber(struct.n_layers);
+  const vocabSize = asNumber(struct.vocab_size);
+  const intermediateSize =
+    asNumber(struct.intermediate_size) ?? asNumber(struct.ffn_dim) ?? asNumber(struct.n_inner) ?? null;
+
+  const dtype = normalizeDtype(struct.dtype ?? struct.torch_dtype);
 
   // 参数量：优先读 safetensors 索引的 total_size（精确），否则按结构推算（标注为估算）
   let paramsCount: number | null = null;
@@ -197,7 +310,7 @@ export function inspectModelDir(inputPath: string, fsDir?: string): ModelInspect
 
   return {
     name: path.basename(dir),
-    path: inputPath,
+    path: dirRuntime,
     kind,
     architecture: architectures[0] ?? (typeof config.model_type === 'string' ? config.model_type : null),
     paramsCount,
