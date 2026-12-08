@@ -33,6 +33,7 @@ import { createLogger } from '../logger.js';
 import { detectFormat, iterateSamples, textOf, toTurns } from './parse.js';
 import { validateFile } from './validate.js';
 import { inspectModelDir } from '../models/inspect.js';
+import { canonicalPath, normalizeImportPath } from '../models/import-resolve.js';
 import { execFile } from '../util/exec.js';
 
 const log = createLogger('dataset');
@@ -127,62 +128,46 @@ export class ModelService {
 
   /** 导入 = 真实读取目录内容后落库；不复制权重文件（模型可能几十 GB）。 */
   async import(input: { path: string; name?: string; runtimeId?: string; distro?: string }): Promise<ModelDetailDTO> {
-    let raw = input.path.trim().replace(/^"|"$/g, '');
-    // ~ 展开：用户常直接粘贴 ~/.cache/modelscope/... ，宿主侧没有 shell 帮你展开。
-    // 用 runtime 内真实 $HOME 替换，避免猜成 C://Users//xxx。
-    if (raw === '~' || raw.startsWith('~/')) {
-      let probeProvider = input.runtimeId ? this.providers?.get(input.runtimeId) : undefined;
-      if (!probeProvider && input.distro) probeProvider = this.providers?.ensureWsl(input.distro);
-      if (!probeProvider) probeProvider = this.providers?.list().find((p) => p.kind === 'wsl');
-      if (!probeProvider) {
-        throw new FtError('FT_E1201', '路径以 ~ 开头，但没有可用的运行时来解析 $HOME', '请填写绝对路径或指定 WSL 发行版');
-      }
-      const home = await this.resolveHome(probeProvider);
+    let raw = input.path.trim().replace(/^["']+|["']+$/g, '');
+
+    // ~ 展开需要运行时 $HOME；这里先解析出 provider，再交给 normalizeImportPath
+    if (raw === '~' || raw.startsWith('~/') || raw.startsWith('~\\')) {
+      const provider = this.pickProvider(input, null);
+      const home = await this.resolveHome(provider);
       if (!home) {
         throw new FtError('FT_E1203', '无法在运行时内解析 $HOME', '请改用绝对路径（如 /home/<user>/...）');
       }
       raw = home + raw.slice(1);
     }
-    const isLinux = raw.startsWith('/');
-    let fsDir: string | undefined;
-    let normalized = raw;
 
-    if (isLinux) {
-      // Linux 路径（如 /home/chan/...）：宿主 fs 看不到，必须经 Provider 映射成 UNC 只读检查。
-      // DB 仍保存 Linux 路径——训练时 toRuntimePath 对以 / 开头的路径直接放行。
-      let provider = input.runtimeId ? this.providers?.get(input.runtimeId) : undefined;
-      if (!provider && input.distro) provider = this.providers?.ensureWsl(input.distro);
-      if (!provider) provider = this.providers?.list().find((p) => p.kind === 'wsl');
-      if (!provider) {
-        throw new FtError('FT_E1201', '未找到可用的 WSL 运行时，无法导入 Linux 路径', '请在环境页接入 WSL 发行版');
-      }
-      normalized = raw.replace(/\/+$/, '') || '/';
-      const mapped = provider.toFsPath(normalized);
-      if (!mapped) throw new FtError('FT_E1203', `无法把 Linux 路径映射到宿主文件系统: ${normalized}`);
-      fsDir = mapped;
+    const norm = normalizeImportPath(raw);
+    let fsDir: string | undefined;
+    let normalized: string;
+
+    if (norm.kind === 'win') {
+      normalized = canonicalPath(norm.value);
     } else {
-      // Windows 路径：兼容 \\wsl.localhost\Distro\... 写法，归一化为 Linux 路径
-      const unc = raw.match(/^\\\\wsl\\.(?:localhost|\\$)\\([^\\]+)\\(.*)$/i);
-      if (unc && unc[2]) {
-        normalized = '/' + unc[2].replace(/\\/g, '/');
-        const distro = unc[1];
-        if (!distro) throw new FtError('FT_E1203', `无法从 UNC 路径解析发行版名: ${raw}`);
-        const provider = this.providers?.ensureWsl(distro);
-        const mapped = provider ? provider.toFsPath(normalized) : null;
-        if (!mapped) throw new FtError('FT_E1203', `无法解析 UNC 路径: ${raw}`);
-        fsDir = mapped;
-        if (!fsDir) throw new FtError('FT_E1203', `无法解析 UNC 路径: ${raw}`);
-      }
+      // posix / unc-wsl：DB 存 Linux 路径，读取走 Provider 映射（WSL → UNC）
+      normalized = norm.value;
+      const resolved = this.mapToHost(normalized, input, norm.distro);
+      fsDir = resolved.fsDir;
     }
 
     const info = inspectModelDir(normalized, fsDir);
-    // 显式记录允许根：模型目录通常位于数据目录之外
-    const parent = path.dirname(info.path);
-    settingsRepo.addRoot(this.db, parent);
+
+    // 同一路径重复导入 = 刷新元数据：保留原有名字（除非显式改名），并明确告知
+    const canonical = canonicalPath(info.path);
+    const existing = modelRepo.findByPath(this.db, canonical);
+    if (existing) {
+      info.warnings.push(`该路径已导入（${existing.name}），本次为刷新元数据`);
+    }
+
+    // 模型目录通常在数据目录之外；只把 Windows 路径记入白名单（Linux 路径由 runtime 接管）
+    if (norm.kind === 'win') settingsRepo.addRoot(this.db, path.dirname(info.path));
 
     const id = modelRepo.create(this.db, {
-      name: input.name?.trim() || info.name,
-      path: info.path,
+      name: input.name?.trim() || existing?.name || info.name,
+      path: canonical,
       kind: info.kind,
       architecture: info.architecture,
       paramsCount: info.paramsCount,
@@ -200,14 +185,79 @@ export class ModelService {
         intermediateSize: info.intermediateSize,
         paramsSource: info.paramsSource,
         adapter: info.adapter,
+        modality: info.modality,
+        trainable: info.trainable,
         warnings: info.warnings,
       }),
     });
 
     const detail = this.get(id);
     this.emit('model_imported', { model: detail });
-    log.info('model imported', { id, kind: detail.kind, params: detail.paramsCount });
+    log.info('model imported', {
+      id,
+      kind: detail.kind,
+      params: detail.paramsCount,
+      trainable: info.trainable,
+      warnings: info.warnings.length,
+    });
     return detail;
+  }
+
+  /**
+   * 选出用于读取该路径的 Provider。
+   * 显式 runtimeId 优先；其次发行版名；最后在可用 WSL 运行时里按"路径真实存在"筛选。
+   */
+  private pickProvider(
+    input: { runtimeId?: string; distro?: string },
+    distroHint: string | null,
+  ): RuntimeProvider {
+    if (input.runtimeId) {
+      const p = this.providers?.get(input.runtimeId);
+      if (!p) throw new FtError('FT_E1201', `未知运行时: ${input.runtimeId}`);
+      return p;
+    }
+    const distro = distroHint ?? input.distro;
+    if (distro) {
+      const p = this.providers?.ensureWsl(distro);
+      if (p) return p;
+    }
+    const fallback = this.providers?.list().find((p) => p.kind === 'wsl');
+    if (!fallback) {
+      throw new FtError(
+        'FT_E1201',
+        '未找到可用的 WSL 运行时，无法读取 Linux 路径',
+        '请在环境页接入 WSL 发行版，或改用 Windows 路径',
+      );
+    }
+    return fallback;
+  }
+
+  /**
+   * Linux 路径 → 宿主可读路径。
+   * 未指定发行版且有多个 WSL 运行时按"映射后目录真实存在"挑选，避免全压到默认发行版。
+   */
+  private mapToHost(
+    linuxPath: string,
+    input: { runtimeId?: string; distro?: string },
+    distroHint: string | null,
+  ): { provider: RuntimeProvider; fsDir: string } {
+    const explicit = input.runtimeId ?? (distroHint ?? input.distro);
+    const pool = explicit
+      ? [this.pickProvider(input, distroHint)]
+      : (this.providers?.list().filter((p) => p.kind === 'wsl') ?? []);
+    if (pool.length === 0) {
+      throw new FtError('FT_E1201', '未找到可用的 WSL 运行时，无法读取 Linux 路径', '请在环境页接入 WSL 发行版');
+    }
+
+    let lastMapped: { provider: RuntimeProvider; fsDir: string } | null = null;
+    for (const provider of pool) {
+      const mapped = provider.toFsPath(linuxPath);
+      if (!mapped) continue;
+      lastMapped = { provider, fsDir: mapped };
+      if (fs.existsSync(mapped)) return lastMapped;
+    }
+    if (lastMapped) return lastMapped;
+    throw new FtError('FT_E1203', `无法把 Linux 路径映射到宿主文件系统: ${linuxPath}`);
   }
 
   async reimport(id: string): Promise<ModelDetailDTO> {

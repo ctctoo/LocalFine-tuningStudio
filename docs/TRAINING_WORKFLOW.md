@@ -113,8 +113,23 @@ POST /api/models/import  {"path":"/home/chan/models/Qwen2.5-7B","distro":"Ubuntu
 ~/.cache/modelscope/hub/models/Qwen/Qwen3.5-0.8B     → ~ 按运行时 $HOME 展开
 ```
 
-多模态模型的 `hidden_size` / `num_hidden_layers` 等位于 `config.json` 的 `text_config` 下，
-导入时会一并读取并提示"训练将只微调文本部分"。
+导入路径的四条规则：
+
+| 情形 | 行为 |
+|---|---|
+| 相对路径（`models/foo`） | **拒绝**并说明原因——否则会以 Core 工作目录为基准导错模型 |
+| 目录下只有一个模型 | 自动进入，并在提示里写明进入了哪一层 |
+| 目录下有多个模型 | **不擅自选择**，列出候选（路径 + 架构 + 能否训练），由你指定其一 |
+| 同一路径重复导入 | 视为刷新元数据，保留已有名字，并提示"本次为刷新" |
+
+导入时还会判定**能否训练**，不能训练的原因直接写进提示（以 `【不可训练】` 开头）：
+
+- 架构不是 CausalLM（如 `Qwen3_5ForConditionalGeneration`）——当前引擎只加载 `AutoModelForCausalLM`
+- 权重只有 GGUF 格式
+- 缺 tokenizer 文件
+- 多模态模型：会提示训练只覆盖文本部分
+
+多模态模型的 `hidden_size` / `num_hidden_layers` 等位于 `config.json` 的 `text_config` 下，导入时会一并读取。
 
 系统实际读取的内容：
 

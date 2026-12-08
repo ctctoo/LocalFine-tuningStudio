@@ -174,7 +174,9 @@ describe('ModelScope 快照目录与多模态配置', () => {
     fs.writeFileSync(path.join(snap, 'tokenizer.json'), '{}');
 
     const info = inspectModelDir(repo);
-    expect(info.path).toBe(repo);
+    // 存下来的必须是真正含 config.json 的那层，否则训练时 from_pretrained 会失败
+    expect(info.path).toBe(snap);
+    expect(info.name).toBe('Qwen--MS--demo');
     expect(info.architecture).toBe('Qwen2ForCausalLM');
     expect(info.warnings.some((w) => w.includes('snapshots'))).toBe(true);
   });

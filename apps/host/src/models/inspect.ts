@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ModelFileInfo } from '@ft/protocol';
 import { FtError } from '@ft/protocol';
+import { formatCandidates, resolveImportTarget, suggestName } from './import-resolve.js';
 
 export interface AdapterInfo {
   r: number | null;
@@ -29,6 +30,10 @@ export interface ModelInspection {
   hasAdapterConfig: boolean;
   hasQuantizationConfig: boolean;
   adapter: AdapterInfo | null;
+  /** text = 纯文本 CausalLM；multimodal = 含视觉/音频输入 */
+  modality: 'text' | 'multimodal' | 'unknown';
+  /** 当前训练引擎（transformers + PEFT，AutoModelForCausalLM）能否直接训练 */
+  trainable: boolean;
   warnings: string[];
 }
 
@@ -65,119 +70,33 @@ function classifyFile(name: string): ModelFileInfo['kind'] {
 }
 
 /**
- * 定位模型根目录。
- *
- * 用户常指向"仓库级"目录而不是真正含 config.json 的那层，典型两种：
- *   1. ModelScope：`Qwen--Qwen3.5-0.8B/snapshots/master/`（还会再套 revisions/<sha>）
- *   2. HuggingFace：`models--org--name/snapshots/<sha>/`
- * 这里向下探最多 3 层，只认**存在 config.json / adapter_config.json** 的目录；
- * 多个候选时优先 snapshots 下的 `master`/`main`，否则取最新修改的那个。
- * 找不到就原样返回，由调用方报"缺少 config.json"，不猜测、不静默兜底。
- */
-function resolveModelRoot(fsDir: string, runtimePath: string): {
-  fsDir: string;
-  runtimePath: string;
-  descended: string[];
-} {
-  const hasModelFiles = (d: string): boolean => {
-    try {
-      const names = new Set(fs.readdirSync(d));
-      return names.has('config.json') || names.has('adapter_config.json');
-    } catch {
-      return false;
-    }
-  };
-  const join = (base: string, seg: string): string =>
-    base.includes('\\') ? path.win32.join(base, seg) : path.posix.join(base, seg);
-  const joinRuntime = (base: string, seg: string): string =>
-    base.includes('\\') ? base : path.posix.join(base, seg);
-
-  let curFs = fsDir;
-  let curRuntime = runtimePath;
-  const descended: string[] = [];
-
-  for (let depth = 0; depth < 3; depth += 1) {
-    if (hasModelFiles(curFs)) break;
-    let children: string[];
-    try {
-      children = fs
-        .readdirSync(curFs, { withFileTypes: true })
-        .filter((e) => e.isDirectory())
-        .map((e) => e.name);
-    } catch {
-      break;
-    }
-    if (children.length === 0) break;
-
-    // 关键路径优先：snapshots / hub / models
-    let pick: string | null = null;
-    if (children.includes('snapshots')) {
-      // snapshots/<rev>：优先 master，否则按修改时间取最新
-      const snapsFs = join(curFs, 'snapshots');
-      const revs = safeSubdirs(snapsFs);
-      if (revs.length > 0) {
-        const preferred = revs.find((r) => r === 'master' || r === 'main') ?? latestByMtime(snapsFs, revs);
-        curFs = join(join(curFs, 'snapshots'), preferred);
-        curRuntime = joinRuntime(joinRuntime(curRuntime, 'snapshots'), preferred);
-        descended.push('snapshots', preferred);
-        continue;
-      }
-    }
-    if (children.includes('hub')) {
-      pick = 'hub';
-    } else if (children.length === 1) {
-      pick = children[0] ?? null;
-    }
-    if (!pick) break;
-    curFs = join(curFs, pick);
-    curRuntime = joinRuntime(curRuntime, pick);
-    descended.push(pick);
-  }
-
-  return { fsDir: curFs, runtimePath: curRuntime, descended };
-}
-
-function safeSubdirs(dir: string): string[] {
-  try {
-    return fs
-      .readdirSync(dir, { withFileTypes: true })
-      .filter((e) => e.isDirectory() || e.isSymbolicLink())
-      .map((e) => e.name);
-  } catch {
-    return [];
-  }
-}
-
-function latestByMtime(dir: string, names: string[]): string {
-  let best = names[0] ?? '';
-  let bestTime = -1;
-  for (const name of names) {
-    try {
-      const t = fs.statSync(path.join(dir, name)).mtimeMs;
-      if (t > bestTime) {
-        bestTime = t;
-        best = name;
-      }
-    } catch {
-      // 忽略不可读项
-    }
-  }
-  return best;
-}
-
-/**
  * 检查目录是否为可用的 Hugging Face 模型目录。
  * 原则：只根据**文件内容**判断，不靠目录名猜；信息缺失就报缺失，不补齐默认值。
  */
 export function inspectModelDir(inputPath: string, fsDir?: string): ModelInspection {
   // inputPath 是 runtime 视角路径（如 /home/chan/...），存库并用于训练；
   // fsDir 是宿主可读路径（WSL → \\wsl.localhost\\Distro\\...），仅用于静态读取。
-  const resolved = resolveModelRoot(fsDir ?? path.resolve(inputPath), inputPath);
-  const dir = resolved.fsDir;
-  const dirRuntime = resolved.runtimePath;
-  if (!fs.existsSync(dir)) throw new FtError('FT_E4001', `目录不存在: ${dir}`, dirRuntime);
-  const stat = fs.statSync(dir);
-  if (!stat.isDirectory()) throw new FtError('FT_E4001', `不是目录: ${dir}`, dirRuntime);
+  const resolved = resolveImportTarget(fsDir ?? path.resolve(inputPath), inputPath);
+  if (!resolved.target) {
+    if (resolved.candidates.length > 1) {
+      throw new FtError(
+        'FT_E4001',
+        formatCandidates(resolved.candidates, inputPath),
+        `可导入数量：${resolved.candidates.length}`,
+      );
+    }
+    const hinted = resolved.sampleEntries.length
+      ? `目录内容：${resolved.sampleEntries.join(' / ')}`
+      : '该目录为空或不可读';
+    throw new FtError(
+      'FT_E4001',
+      `未在该目录（含 3 层子目录）找到模型：缺少 config.json / adapter_config.json`,
+      hinted,
+    );
+  }
+  const dir = resolved.target.fsDir;
+  const dirRuntime = resolved.target.runtimePath;
+  const descended = resolved.target.descended;
 
   // UNC/9p 下符号链接的 Dirent.isFile() 为 false，但目标可读；放宽到"非目录"
   const entries = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => !d.isDirectory());
@@ -188,8 +107,8 @@ export function inspectModelDir(inputPath: string, fsDir?: string): ModelInspect
 
   const names = new Set(entries.map((e) => e.name));
   const warnings: string[] = [];
-  if (resolved.descended.length > 0) {
-    warnings.push(`已自动进入子目录定位模型：${resolved.descended.join(' / ')}`);
+  if (descended.length > 0) {
+    warnings.push(`已自动进入子目录定位模型：${descended.join(' / ')}`);
   }
 
   const configPath = path.join(dir, 'config.json');
@@ -308,9 +227,22 @@ export function inspectModelDir(inputPath: string, fsDir?: string): ModelInspect
     warnings.push('adapter 未记录 base_model_name_or_path，合并时需要手动指定基座模型');
   }
 
+  // ── 模态与「能不能训练」：导入是登记元数据，但必须提前说清后续会失败的地方 ──
+  const modality = detectModality(config, names);
+  const blockers = collectBlockers({
+    architecture: architectures[0] ?? null,
+    hasTokenizer: tokenizerFiles.length > 0,
+    weightFiles,
+    hasAdapterConfig,
+    modality,
+  });
+  for (const b of blockers) warnings.push(`【不可训练】${b}`);
+
   return {
-    name: path.basename(dir),
+    name: suggestName(dirRuntime),
     path: dirRuntime,
+    modality,
+    trainable: blockers.length === 0,
     kind,
     architecture: architectures[0] ?? (typeof config.model_type === 'string' ? config.model_type : null),
     paramsCount,
@@ -375,4 +307,47 @@ function safeSize(p: string): number {
     // UNC/9p 下部分符号链接无法 stat，但文件确实存在；不作为错误
     return 0;
   }
+}
+
+type Modality = ModelInspection['modality'];
+
+/** 多模态判定：只看文件与配置里的确定证据，不从目录名推断。 */
+function detectModality(config: Record<string, unknown>, names: Set<string>): Modality {
+  if (config.image_token_id !== undefined || config.vision_config !== undefined) return 'multimodal';
+  if (config.audio_config !== undefined || config.audio_token_id !== undefined) return 'multimodal';
+  if (names.has('preprocessor_config.json') || names.has('video_preprocessor_config.json')) return 'multimodal';
+  return Object.keys(config).length > 0 ? 'text' : 'unknown';
+}
+
+const CAUSAL_SUPPORTED = /ForCausalLM$|LMHeadModel$/;
+const NON_CAUSAL = /ForConditionalGeneration$|ForVision2Seq$|ForImageTextToText$|ForSeq2SeqLM$|ForSpeechSeq2Seq$/;
+
+/** 汇总"导入后无法训练"的确定原因；每条都可直接指导用户下一步。 */
+function collectBlockers(input: {
+  architecture: string | null;
+  hasTokenizer: boolean;
+  weightFiles: string[];
+  hasAdapterConfig: boolean;
+  modality: Modality;
+}): string[] {
+  const out: string[] = [];
+  const onlyGguf = input.weightFiles.length > 0 && input.weightFiles.every((f) => f.endsWith('.gguf'));
+  if (onlyGguf) {
+    out.push('权重只有 GGUF 格式，当前引擎用 transformers 加载原始权重，无法训练');
+  }
+  if (!input.hasTokenizer && !input.hasAdapterConfig) {
+    out.push('缺少 tokenizer 文件，训练时无法编码数据（需要 tokenizer.json 或 tokenizer.model）');
+  }
+  if (input.architecture && NON_CAUSAL.test(input.architecture)) {
+    out.push(
+      `架构 ${input.architecture} 不是 CausalLM，当前引擎只加载 AutoModelForCausalLM；` +
+        '需换用纯文本模型或扩展引擎适配',
+    );
+  } else if (input.architecture && !CAUSAL_SUPPORTED.test(input.architecture) && !input.hasAdapterConfig) {
+    out.push(`架构 ${input.architecture} 未确认为 CausalLM，训练前需验证能否加载`);
+  }
+  if (input.modality === 'multimodal' && out.length === 0) {
+    out.push('检测到视觉/音频输入，训练仅覆盖文本部分，多模态数据会被忽略');
+  }
+  return out;
 }
