@@ -1,0 +1,20 @@
+[package]
+name = "finetune-studio"
+version = "0.1.0"
+description = "FineTune Studio desktop shell"
+edition = "2021"
+rust-version = "1.77"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[features]
+# 默认不启用自定义协议；打包时若需 file:// 资源可开启
+default = []
+
+[[bin]]
+name = "finetune-studio"
+path = "src/main.rs"

@@ -1,0 +1,115 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --ft-surface: 248 249 251;
+  --ft-elevated: 255 255 255;
+  --ft-line: 226 229 235;
+  --ft-ink: 22 26 34;
+  --ft-muted: 108 116 130;
+  --ft-accent: 37 99 235;
+  --ft-ok: 21 145 74;
+  --ft-warn: 176 120 4;
+  --ft-bad: 205 44 44;
+  --ft-info: 3 122 185;
+}
+
+.dark {
+  --ft-surface: 15 18 24;
+  --ft-elevated: 22 26 34;
+  --ft-line: 40 46 58;
+  --ft-ink: 228 233 242;
+  --ft-muted: 138 148 166;
+  --ft-accent: 74 142 255;
+  --ft-ok: 60 200 120;
+  --ft-warn: 226 174 40;
+  --ft-bad: 246 96 88;
+  --ft-info: 76 180 240;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+body {
+  @apply bg-surface text-ink antialiased;
+  font-size: 13px;
+  font-feature-settings: 'tnum' 1, 'cv05' 1;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: rgb(var(--ft-accent) / 0.28);
+}
+
+/* 桌面工具风格滚动条：细、低对比 */
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgb(var(--ft-line));
+  border-radius: 6px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--ft-muted) / 0.6);
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@layer components {
+  .ft-panel {
+    @apply rounded-card border border-line bg-elevated;
+  }
+  .ft-panel-hover {
+    @apply transition-colors duration-150 hover:border-muted/40;
+  }
+  .ft-label {
+    @apply text-2xs font-medium uppercase tracking-[0.08em] text-muted;
+  }
+  .ft-divider {
+    @apply border-t border-line;
+  }
+  .ft-btn {
+    @apply inline-flex select-none items-center justify-center gap-1.5 rounded-md border border-line bg-elevated px-2.5 py-[5px]
+      text-xs font-medium text-ink transition-colors hover:border-muted/50 hover:bg-surface
+      disabled:cursor-not-allowed disabled:opacity-45;
+  }
+  .ft-btn-primary {
+    @apply border-accent/70 bg-accent/90 text-white hover:border-accent hover:bg-accent;
+  }
+  .ft-btn-ghost {
+    @apply border-transparent bg-transparent hover:bg-surface;
+  }
+  .ft-input {
+    @apply h-[30px] w-full rounded-md border border-line bg-surface px-2.5 text-xs text-ink outline-none
+      transition-colors placeholder:text-muted/70 focus:border-accent/70;
+  }
+  .ft-table {
+    @apply w-full border-collapse text-xs;
+  }
+  .ft-table th {
+    @apply border-b border-line px-3 py-2 text-left text-2xs font-medium uppercase tracking-[0.06em] text-muted;
+  }
+  .ft-table td {
+    @apply border-b border-line/70 px-3 py-2 align-middle;
+  }
+  .ft-table tbody tr:hover {
+    @apply bg-surface;
+  }
+  .ft-mono {
+    @apply font-mono text-[11px] leading-[1.5];
+  }
+}
+
+/* 状态灯：仅用实心小圆，不做发光 */
+.status-dot {
+  @apply inline-block h-[6px] w-[6px] rounded-full;
+}

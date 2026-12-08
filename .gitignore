@@ -1,0 +1,22 @@
+node_modules/
+dist/
+*.tsbuildinfo
+
+# 本地运行与验证产物
+.runtime-test/
+.tools/
+*.log
+wsl-probe.json
+
+# 构建产物
+apps/desktop/dist/
+apps/host/dist/
+packages/protocol/dist/
+src-tauri/target/
+
+# 工作区本地数据（记忆、会话缓存等），不属于交付物
+.workbuddy/
+
+# 系统
+.DS_Store
+Thumbs.db
