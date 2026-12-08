@@ -79,6 +79,14 @@ async function main(): Promise<void> {
   log.info('starting core', { dataDir: config.dataDir, port: config.port, node: process.version });
 
   const releaseLock = acquireSingleInstanceLock(config.lockFile);
+  // 显式启动标记：与日志里的 exit 记录配对，用来区分"自己退出"和"被外部终止"
+  log.info('core starting', {
+    pid: process.pid,
+    node: process.version,
+    platform: `${process.platform}-${process.arch}`,
+    dataDir: config.paths.dataDir,
+    port: config.port,
+  });
   const db = new Db(config.paths.dbPath);
   const applied = runMigrations(db);
   log.info('database ready', { schemaVersion: currentSchemaVersion(db), appliedMigrations: applied });
@@ -178,10 +186,11 @@ async function main(): Promise<void> {
   process.stdout.write(`FT_CORE_READY ${JSON.stringify({ port: config.port, url: `http://${config.host}:${config.port}`, token: config.wsToken })}\n`);
 
   let shuttingDown = false;
-  const shutdown = async (signal: string) => {
+  // exitCode 必须区分"正常停止"与"崩溃"：统一 exit(0) 会让守护者把崩溃当成优雅退出，从此不再拉起进程
+  const shutdown = async (signal: string, exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    log.info('shutting down', { signal });
+    log.info('shutting down', { signal, exitCode });
     try {
       await supervisor.stop(5_000);
     } catch (e) {
@@ -194,16 +203,17 @@ async function main(): Promise<void> {
     }
     db.close();
     releaseLock();
-    process.exit(0);
+    process.exit(exitCode);
   };
 
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
   process.on('uncaughtException', (err) => {
     log.error('uncaught exception', { error: err.stack ?? err.message });
-    void shutdown('uncaughtException');
+    void shutdown('uncaughtException', 70);
   });
   process.on('unhandledRejection', (reason) => {
+    // 不退出：单次未处理的 Promise 不应带走整个 Core，但必须留下可检索的记录
     log.error('unhandled rejection', { reason: String(reason) });
   });
 }
