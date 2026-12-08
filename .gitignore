@@ -8,6 +8,10 @@ dist/
 *.log
 wsl-probe.json
 
+# Python 编译产物
+__pycache__/
+*.pyc
+
 # 构建产物
 apps/desktop/dist/
 apps/host/dist/
