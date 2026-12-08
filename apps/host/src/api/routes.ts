@@ -23,6 +23,7 @@ import {
 import type { DatasetService, ModelService } from '../datasets/service.js';
 import type { TaskManager } from '../tasks/manager.js';
 import type { MergeManager, CreateMergeInput } from '../tasks/merge.js';
+import type { CompareManager, CreateCompareInput } from '../tasks/compare.js';
 import { currentSchemaVersion } from '../store/migrate.js';
 import type { Router } from './router.js';
 import { safeJoin } from '../util/paths.js';
@@ -43,6 +44,7 @@ export interface CoreContext {
   datasets: DatasetService;
   tasks: TaskManager;
   merges: MergeManager;
+  compares: CompareManager;
   startedAt: number;
   /** 最近一次探测报告（Providers 已根据它刷新） */
   probe: ProbeReport | null;
@@ -296,6 +298,17 @@ export function registerRoutes(router: Router, ctx: CoreContext): void {
       return { tasks: taskRepo.list(ctx.db, Number.isFinite(limit) ? limit : 100).map(toTaskDTO) };
     })
     /* --------------------------------- Adapter 合并 -------------------------------- */
+    /* -------------------------------- Prompt 对比 -------------------------------- */
+    .add('GET', '/api/comparisons', () => ({ comparisons: ctx.compares.list() }))
+    .add('POST', '/api/comparisons', async ({ body }) => {
+      const b = (body ?? {}) as CreateCompareInput;
+      if (!b.baseModelId) throw new FtError('FT_E2002', '缺少 baseModelId');
+      return { comparison: await ctx.compares.create(b) };
+    })
+    .add('GET', '/api/comparisons/:id', ({ params }) => ({ comparison: ctx.compares.get(params.id as string) }))
+    .add('POST', '/api/comparisons/:id/cancel', async ({ params }) => {
+      return { comparison: await ctx.compares.cancel(params.id as string) };
+    })
     .add('GET', '/api/merges', () => ({ merges: ctx.merges.list() }))
     .add('POST', '/api/merges', async ({ body }) => {
       const b = (body ?? {}) as CreateMergeInput;

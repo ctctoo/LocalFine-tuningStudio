@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
-import { Boxes, FolderSearch, Layers, RefreshCw, Trash2, Upload } from 'lucide-vue-next';
+import { AlertTriangle, Boxes, FolderSearch, Layers, MessageSquare, RefreshCw, Trash2, Upload } from 'lucide-vue-next';
 import Panel from '@/components/Panel.vue';
 import EmptyState from '@/components/EmptyState.vue';
 import StatusPill from '@/components/StatusPill.vue';
@@ -103,6 +103,140 @@ function schedulePoll(id: string): void {
   }, 1200);
 }
 
+interface CompareAnswer {
+  variant: string;
+  index: number;
+  prompt: string;
+  answer: string;
+  newTokens: number;
+  elapsedSeconds: number;
+  tokensPerSecond: number;
+  error?: string;
+}
+interface CompareJob {
+  id: string;
+  state: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+  stage: string;
+  progress: number;
+  answers: CompareAnswer[];
+  errorCode: string | null;
+  errorMessage: string | null;
+  baseName: string;
+  adapterName: string | null;
+}
+
+const compareAdapter = ref<{ id: string; name: string; baseModel: string | null } | null>(null);
+const compareBaseId = ref('');
+const compareEnvId = ref('');
+const comparePrompts = ref('');
+const compareMaxNew = ref(96);
+const compareTemperature = ref(0);
+const compareTopP = ref(0.95);
+const compareRepetition = ref(1.0);
+const compareTemplate = ref<'auto' | 'alpaca'>('auto');
+const compareJob = ref<CompareJob | null>(null);
+const comparing = ref(false);
+let compareTimer: ReturnType<typeof setTimeout> | null = null;
+
+function openCompare(m: { id: string; name: string; adapter: { baseModel: string | null } | null }): void {
+  compareAdapter.value = { id: m.id, name: m.name, baseModel: m.adapter?.baseModel ?? null };
+  compareJob.value = null;
+  const readyEnv = envStore.items.find((e) => e.status === 'ready');
+  compareEnvId.value = readyEnv?.id ?? '';
+  // 默认用 adapter 训练时的基座：配错的组合会得到毫无意义的输出
+  const hint = (m.adapter?.baseModel ?? '').toLowerCase();
+  const matched = hint
+    ? baseCandidates.value.find((b) => {
+        const p = b.path.toLowerCase();
+        return p === hint || p.startsWith(hint) || hint.startsWith(p);
+      })
+    : undefined;
+  const plainBase = baseCandidates.value.find((b) => b.kind === 'base');
+  compareBaseId.value = matched?.id ?? plainBase?.id ?? baseCandidates.value[0]?.id ?? '';
+  if (!comparePrompts.value) comparePrompts.value = '';
+}
+
+const compareMismatch = computed(() => {
+  const hint = compareAdapter.value?.baseModel;
+  if (!hint) return false;
+  const selected = models.items.find((b) => b.id === compareBaseId.value);
+  if (!selected) return false;
+  const a = hint.toLowerCase();
+  const b = selected.path.toLowerCase();
+  return !(a === b || a.startsWith(b) || b.startsWith(a) || b.includes(a) || a.includes(b));
+});
+
+const compareRows = computed(() => {
+  const answers = compareJob.value?.answers ?? [];
+  const byIndex = new Map<number, { prompt: string; base?: CompareAnswer; adapter?: CompareAnswer }>();
+  for (const a of answers) {
+    if (typeof a.index !== 'number') continue;
+    const row = byIndex.get(a.index) ?? { prompt: a.prompt };
+    if (a.variant === 'base') row.base = a;
+    else if (a.variant === 'adapter') row.adapter = a;
+    byIndex.set(a.index, row);
+  }
+  return [...byIndex.entries()].sort((x, y) => x[0] - y[0]).map(([, v]) => v);
+});
+
+async function startCompare(): Promise<void> {
+  if (!compareAdapter.value) return;
+  if (!compareBaseId.value) {
+    ui.toast('warn', '请选择基座模型');
+    return;
+  }
+  const prompts = comparePrompts.value
+    .split(/\n\s*\n/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (prompts.length === 0) {
+    ui.toast('warn', '请输入至少一个 Prompt', '多个 Prompt 之间用空行分隔');
+    return;
+  }
+  comparing.value = true;
+  try {
+    const data = await api<{ comparison: CompareJob }>('/api/comparisons', {
+      method: 'POST',
+      json: {
+        baseModelId: compareBaseId.value,
+        adapterModelId: compareAdapter.value.id,
+        ...(compareEnvId.value ? { environmentId: compareEnvId.value } : {}),
+        prompts,
+        maxNewTokens: compareMaxNew.value,
+        temperature: compareTemperature.value,
+        topP: compareTopP.value,
+        repetitionPenalty: compareRepetition.value,
+        template: compareTemplate.value,
+      },
+    });
+    compareJob.value = data.comparison;
+    pollCompare(data.comparison.id);
+  } catch (e) {
+    ui.toast('bad', '对比失败', (e as Error).message);
+  } finally {
+    comparing.value = false;
+  }
+}
+
+function pollCompare(id: string): void {
+  if (compareTimer) clearTimeout(compareTimer);
+  compareTimer = setTimeout(async () => {
+    try {
+      const data = await api<{ comparison: CompareJob }>(`/api/comparisons/${encodeURIComponent(id)}`);
+      compareJob.value = data.comparison;
+      if (data.comparison.state === 'QUEUED' || data.comparison.state === 'RUNNING') {
+        pollCompare(id);
+        return;
+      }
+      if (data.comparison.state === 'FAILED') {
+        ui.toast('bad', '对比失败', data.comparison.errorMessage ?? undefined);
+      }
+    } catch {
+      compareTimer = setTimeout(() => pollCompare(id), 2000);
+    }
+  }, 1200);
+}
+
 onMounted(() => models.load());
 
 async function doImport(): Promise<void> {
@@ -166,6 +300,128 @@ function toggleExpand(id: string): void {
         导入会真实读取目录内容：解析 config.json、权重分片与 tokenizer 文件；缺少关键文件会直接报错，不会用目录名猜测类型。<br />
         WSL 内的模型（<span class="font-mono">/home/...</span>）通过 UNC 只读映射解析，训练时仍使用 Linux 路径。
       </p>
+
+      <!-- Prompt 回答对比 -->
+      <div v-if="compareAdapter" class="mb-3 rounded-md border border-line bg-surface p-3">
+        <div class="mb-2 flex items-center justify-between">
+          <div class="flex items-center gap-1.5 text-2xs text-ink">
+            <MessageSquare :size="12" />
+            同一 Prompt 分别用基座与 <span class="font-mono">{{ compareAdapter.name }}</span> 生成，直接对比回答
+          </div>
+          <button class="ft-btn ft-btn-ghost text-2xs" @click="compareAdapter = null; compareJob = null">关闭</button>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-[1fr_1fr_260px]">
+          <label class="block">
+            <span class="ft-label">基座模型</span>
+            <select v-model="compareBaseId" class="ft-input mt-1">
+              <option value="" disabled>请选择基座</option>
+              <option v-for="b in baseCandidates" :key="b.id" :value="b.id">{{ b.name }}</option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="ft-label">运行环境</span>
+            <select v-model="compareEnvId" class="ft-input mt-1">
+              <option value="" disabled>请选择环境</option>
+              <option v-for="e in envStore.items.filter((x) => x.status === 'ready')" :key="e.id" :value="e.id">
+                {{ e.name }}（Python {{ e.pythonVersion ?? '?' }}）
+              </option>
+            </select>
+          </label>
+          <div class="grid grid-cols-2 gap-2">
+            <label class="block">
+              <span class="ft-label">最大新 token</span>
+              <input v-model.number="compareMaxNew" type="number" min="1" max="1024" class="ft-input mt-1" />
+            </label>
+            <label class="block">
+              <span class="ft-label">温度（0=贪心）</span>
+              <input v-model.number="compareTemperature" type="number" min="0" max="2" step="0.1" class="ft-input mt-1" />
+            </label>
+            <label class="block">
+              <span class="ft-label">Top-P</span>
+              <input v-model.number="compareTopP" type="number" min="0.1" max="1" step="0.05" class="ft-input mt-1" />
+            </label>
+            <label class="block">
+              <span class="ft-label">重复惩罚</span>
+              <input v-model.number="compareRepetition" type="number" min="1" max="2" step="0.05" class="ft-input mt-1" />
+            </label>
+            <label class="col-span-2 block">
+              <span class="ft-label">Prompt 模板</span>
+              <select v-model="compareTemplate" class="ft-input mt-1">
+                <option value="auto">自动（tokenizer.chat_template 优先）</option>
+                <option value="alpaca">训练模板（### Instruction / Response）</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="mt-1.5 flex flex-wrap items-center gap-2 text-[10px]">
+          <span v-if="compareAdapter.baseModel" class="truncate text-muted">
+            adapter 记录的基座：<span class="font-mono">{{ compareAdapter.baseModel }}</span>
+          </span>
+          <span v-if="compareMismatch" class="flex items-center gap-1 text-warn">
+            <AlertTriangle :size="10" /> 当前基座与记录不一致，输出可能无意义
+          </span>
+        </div>
+
+        <label class="mt-2 block">
+          <span class="ft-label">Prompt（多个之间用空行分隔，最多 8 个）</span>
+          <textarea
+            v-model="comparePrompts"
+            rows="3"
+            class="ft-input !h-auto min-h-[64px] mt-1 py-1.5 font-mono text-[11px]"
+            placeholder="什么是 LoRA？&nbsp;&nbsp;（空一行）&nbsp;&nbsp;QLoRA 与 LoRA 的主要区别是什么？"
+          />
+        </label>
+
+        <div class="mt-2 flex items-center gap-2">
+          <button
+            class="ft-btn ft-btn-primary text-2xs"
+            :disabled="comparing || (compareJob != null && (compareJob.state === 'QUEUED' || compareJob.state === 'RUNNING'))"
+            @click="startCompare"
+          >
+            {{ comparing ? '提交中…' : '开始对比' }}
+          </button>
+          <span v-if="compareJob" class="text-[10px]" :class="compareJob.state === 'FAILED' ? 'text-bad' : compareJob.state === 'COMPLETED' ? 'text-ok' : 'text-info'">
+            {{ compareJob.stage }} · {{ compareJob.state }}
+          </span>
+          <span class="text-[10px] text-muted">贪心解码时同一 Prompt 结果可复现</span>
+        </div>
+
+        <div v-if="compareJob" class="mt-2 h-1 overflow-hidden rounded bg-secondary">
+          <div
+            class="h-full transition-[width] duration-500"
+            :class="compareJob.state === 'FAILED' ? 'bg-bad' : compareJob.state === 'COMPLETED' ? 'bg-ok' : 'bg-accent'"
+            :style="{ width: `${compareJob.state === 'FAILED' ? 100 : compareJob.progress}%` }"
+          />
+        </div>
+        <p v-if="compareJob?.errorMessage" class="mt-1 text-[10px] text-bad">{{ compareJob.errorMessage }}</p>
+
+        <div v-if="compareRows.length" class="mt-3 space-y-3">
+          <div v-for="(row, i) in compareRows" :key="i" class="rounded border border-line">
+            <div class="border-b border-line bg-elevated px-2 py-1 text-[11px] text-ink">
+              <span class="text-muted">#{{ i + 1 }}</span> {{ row.prompt }}
+            </div>
+            <div class="grid divide-x divide-line md:grid-cols-2">
+              <div class="p-2">
+                <div class="mb-1 flex items-center justify-between text-[10px] text-muted">
+                  <span>基座</span>
+                  <span v-if="row.base" class="font-mono">{{ row.base.newTokens }} tok · {{ row.base.tokensPerSecond }} tok/s</span>
+                </div>
+                <p class="whitespace-pre-wrap break-words text-[11px] leading-relaxed text-ink">{{ row.base?.answer || '（空）' }}</p>
+              </div>
+              <div class="p-2">
+                <div class="mb-1 flex items-center justify-between text-[10px] text-muted">
+                  <span class="text-ok">微调后</span>
+                  <span v-if="row.adapter" class="font-mono">{{ row.adapter.newTokens }} tok · {{ row.adapter.tokensPerSecond }} tok/s</span>
+                </div>
+                <p class="whitespace-pre-wrap break-words text-[11px] leading-relaxed text-ink">{{ row.adapter?.answer || '（空）' }}</p>
+                <p v-if="row.adapter?.error" class="mt-1 text-[10px] text-bad">{{ row.adapter.error }}</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <!-- Adapter 合并 -->
       <div v-if="mergeAdapter" class="mb-3 rounded-md border border-line bg-surface p-3">
@@ -280,6 +536,13 @@ function toggleExpand(id: string): void {
               <td class="text-[10px] text-muted">{{ m.quantization ?? '—' }}</td>
               <td class="text-right">
                 <div class="flex justify-end gap-1 whitespace-nowrap">
+                  <button
+                    v-if="m.kind === 'lora_adapter'"
+                    class="ft-btn ft-btn-ghost text-2xs"
+                    @click.stop="openCompare(m)"
+                  >
+                    <MessageSquare :size="11" /> 对比
+                  </button>
                   <button
                     v-if="m.kind === 'lora_adapter'"
                     class="ft-btn ft-btn-ghost text-2xs"

@@ -15,6 +15,7 @@ import { WorkerSupervisor } from './ipc/supervisor.js';
 import { DatasetService, ModelService } from './datasets/service.js';
 import { TaskManager } from './tasks/manager.js';
 import { MergeManager } from './tasks/merge.js';
+import { CompareManager } from './tasks/compare.js';
 import { createServer } from './api/server.js';
 import type { CoreContext } from './api/routes.js';
 
@@ -105,6 +106,7 @@ async function main(): Promise<void> {
 
   const tasks = new TaskManager(db, providers, supervisor, bus, config.paths, config.workerDir);
   const merges = new MergeManager(db, providers, bus, config.paths, config.workerDir, models);
+  const compares = new CompareManager(db, providers, bus, config.paths, config.workerDir, models);
 
   const ctx: CoreContext = {
     config,
@@ -118,6 +120,7 @@ async function main(): Promise<void> {
     datasets,
     tasks,
     merges,
+    compares,
     startedAt: Date.now(),
     probe: null,
   };
