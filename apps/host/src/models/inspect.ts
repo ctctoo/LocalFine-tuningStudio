@@ -214,9 +214,13 @@ export function inspectModelDir(inputPath: string, fsDir?: string): ModelInspect
   }
   if (!hasConfig) warnings.push('无 config.json（LoRA adapter 目录正常现象），合并时需指定基座模型');
 
+  // 合并产物的判据是 merge_manifest.json（由 merge_runner 写入），不是目录名或命名约定
+  const hasMergeManifest = names.has('merge_manifest.json');
+
   let kind: ModelInspection['kind'];
   if (hasAdapterConfig) kind = 'lora_adapter';
   else if (quantization) kind = 'quantized';
+  else if (hasMergeManifest && weightFiles.length > 0) kind = 'merged';
   else if (config.architectures && architectures.length > 0 && weightFiles.length > 0) kind = 'base';
   else kind = 'unverified';
 

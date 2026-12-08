@@ -14,6 +14,7 @@ import { EnvironmentManager } from './env/manager.js';
 import { WorkerSupervisor } from './ipc/supervisor.js';
 import { DatasetService, ModelService } from './datasets/service.js';
 import { TaskManager } from './tasks/manager.js';
+import { MergeManager } from './tasks/merge.js';
 import { createServer } from './api/server.js';
 import type { CoreContext } from './api/routes.js';
 
@@ -103,6 +104,7 @@ async function main(): Promise<void> {
   const datasets = new DatasetService(db, config.paths, (event, payload) => bus.emit(event, payload));
 
   const tasks = new TaskManager(db, providers, supervisor, bus, config.paths, config.workerDir);
+  const merges = new MergeManager(db, providers, bus, config.paths, config.workerDir, models);
 
   const ctx: CoreContext = {
     config,
@@ -115,6 +117,7 @@ async function main(): Promise<void> {
     models,
     datasets,
     tasks,
+    merges,
     startedAt: Date.now(),
     probe: null,
   };

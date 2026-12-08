@@ -38,7 +38,7 @@ const dotClass = computed(() => {
 
 <template>
   <span
-    class="inline-flex h-[20px] items-center gap-1.5 rounded border px-1.5 text-2xs font-medium"
+    class="inline-flex h-[20px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded border px-1.5 text-2xs font-medium"
     :class="toneClass"
     :title="detail"
   >

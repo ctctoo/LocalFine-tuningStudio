@@ -257,6 +257,33 @@ tasks/<taskId>/output/
 
 Adapter 与合并后的完整模型是两类对象，分别管理。**当前版本尚未实现合并与导出到 safetensors 完整模型**（Phase 4）。
 
+## 9.5 Adapter 合并为完整模型
+
+训练产出的是 LoRA adapter（几十 MB），必须配合基座使用。要得到可独立分发的模型，需要合并。
+
+**入口**：模型页 → LoRA Adapter 行 → 「合并」，选择基座、运行环境与输出精度。
+
+**规则**（都由引擎真实校验，不是界面提示）：
+
+| 情况 | 行为 |
+|---|---|
+| 基座是 CausalLM | 允许合并 |
+| 基座是多模态（如 `Qwen3_5ForConditionalGeneration`） | 直接拒绝，指出架构不是 CausalLM |
+| adapter 与基座不匹配 | `merge_and_unload` 抛错 → 任务失败，错误写入日志 |
+| 输出目录无权重 | 即使进程返回 0 也判定失败 |
+
+**产物**：`<dataDir>/merges/<jobId>/output/` 内含 `config.json`、`model.safetensors`（基座 + LoRA 增量）、tokenizer、`merge_manifest.json`。
+
+manifest 记录基座/adapter 路径、精度、参数量、每个文件的 sha256、以及**自检结果**——合并完成后会重新加载产物并做一次前向，`verified: true` 才代表文件真的可加载，而不只是"复制成功"。
+
+产物随后自动进入模型库，类型显示为「合并模型」（判据是目录里的 `merge_manifest.json`）。
+
+**默认在 CPU 上合并**：合并是权重加法，不需要 GPU，避免和训练抢显存。7B 模型 bf16 约需 14 GB 内存。
+
+**耗时参考**（RTX 4070 机器，WSL）：
+- 158K 参数 tiny 模型：约 9.5 秒
+- 0.6B 模型：约 1–2 分钟（取决于磁盘写入）
+
 ## 10. 本机实测记录（可复现样例）
 
 | 项 | 值 |

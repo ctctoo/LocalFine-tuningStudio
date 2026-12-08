@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
-import { Boxes, FolderSearch, RefreshCw, Trash2, Upload } from 'lucide-vue-next';
+import { computed, onMounted, ref } from 'vue';
+import { Boxes, FolderSearch, Layers, RefreshCw, Trash2, Upload } from 'lucide-vue-next';
 import Panel from '@/components/Panel.vue';
 import EmptyState from '@/components/EmptyState.vue';
 import StatusPill from '@/components/StatusPill.vue';
 import { useModelStore } from '@/stores/models';
 import { useUiStore } from '@/stores/ui';
+import { useEnvironmentStore } from '@/stores/environments';
+import { api } from '@/api/client';
 import { MODEL_KIND_META, formatBytes, formatParams, formatTime } from '@/utils/format';
 
 const models = useModelStore();
@@ -13,6 +15,93 @@ const ui = useUiStore();
 const importPath = ref('');
 const importDistro = ref('Ubuntu');
 const expanded = ref<string | null>(null);
+const envStore = useEnvironmentStore();
+
+interface MergeJob {
+  id: string;
+  state: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+  stage: string;
+  progress: number;
+  message: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  resultModelId: string | null;
+  baseName: string;
+  adapterName: string;
+  outputPath: string;
+  warnings: string[];
+}
+
+const merging = ref(false);
+const mergeAdapter = ref<{ id: string; name: string; baseModel: string | null } | null>(null);
+const mergeBaseId = ref('');
+const mergeEnvId = ref('');
+const mergeDtype = ref<'bfloat16' | 'float16' | 'float32'>('bfloat16');
+const mergeJob = ref<MergeJob | null>(null);
+let pollTimer: ReturnType<typeof setTimeout> | null = null;
+
+const baseCandidates = computed(() => models.items.filter((m) => m.kind !== 'lora_adapter'));
+
+function openMerge(m: { id: string; name: string; adapter: { baseModel: string | null } | null }): void {
+  mergeAdapter.value = { id: m.id, name: m.name, baseModel: m.adapter?.baseModel ?? null };
+  mergeJob.value = null;
+  const readyEnv = envStore.items.find((e) => e.status === 'ready');
+  mergeEnvId.value = readyEnv?.id ?? '';
+  // 优先选与 adapter 记录一致的基座
+  const hint = (m.adapter?.baseModel ?? '').toLowerCase();
+  const matched = baseCandidates.value.find((b) => hint && (b.path.toLowerCase().includes(hint) || hint.includes(b.name.toLowerCase())));
+  mergeBaseId.value = matched?.id ?? baseCandidates.value[0]?.id ?? '';
+}
+
+async function startMerge(): Promise<void> {
+  if (!mergeAdapter.value) return;
+  if (!mergeBaseId.value) {
+    ui.toast('warn', '请选择基座模型');
+    return;
+  }
+  merging.value = true;
+  try {
+    const data = await api<{ merge: MergeJob }>('/api/merges', {
+      method: 'POST',
+      json: {
+        adapterModelId: mergeAdapter.value.id,
+        baseModelId: mergeBaseId.value,
+        ...(mergeEnvId.value ? { environmentId: mergeEnvId.value } : {}),
+        dtype: mergeDtype.value,
+      },
+    });
+    mergeJob.value = data.merge;
+    ui.toast('ok', '合并已开始', `${data.merge.baseName} + ${data.merge.adapterName}`);
+    schedulePoll(data.merge.id);
+  } catch (e) {
+    ui.toast('bad', '合并启动失败', (e as Error).message);
+  } finally {
+    merging.value = false;
+  }
+}
+
+function schedulePoll(id: string): void {
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = setTimeout(async () => {
+    try {
+      const data = await api<{ merge: MergeJob }>(`/api/merges/${encodeURIComponent(id)}`);
+      mergeJob.value = data.merge;
+      if (data.merge.state === 'QUEUED' || data.merge.state === 'RUNNING') {
+        schedulePoll(id);
+        return;
+      }
+      if (data.merge.state === 'COMPLETED') {
+        await models.load();
+        ui.toast('ok', '合并完成', '已作为新模型加入模型库');
+      } else if (data.merge.state === 'FAILED') {
+        ui.toast('bad', '合并失败', data.merge.errorMessage ?? undefined);
+      }
+    } catch {
+      // 静默重试一次，避免瞬时错误打断
+      pollTimer = setTimeout(() => schedulePoll(id), 2000);
+    }
+  }, 1200);
+}
 
 onMounted(() => models.load());
 
@@ -78,11 +167,86 @@ function toggleExpand(id: string): void {
         WSL 内的模型（<span class="font-mono">/home/...</span>）通过 UNC 只读映射解析，训练时仍使用 Linux 路径。
       </p>
 
+      <!-- Adapter 合并 -->
+      <div v-if="mergeAdapter" class="mb-3 rounded-md border border-line bg-surface p-3">
+        <div class="mb-2 flex items-center justify-between">
+          <div class="flex items-center gap-1.5 text-2xs text-ink">
+            <Layers :size="12" />
+            将 <span class="font-mono">{{ mergeAdapter.name }}</span> 合并进基座，生成可独立加载的完整模型
+          </div>
+          <button class="ft-btn ft-btn-ghost text-2xs" @click="mergeAdapter = null; mergeJob = null">关闭</button>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-[1fr_1fr_120px_auto]">
+          <label class="block">
+            <span class="ft-label">基座模型</span>
+            <select v-model="mergeBaseId" class="ft-input mt-1">
+              <option value="" disabled>请选择基座</option>
+              <option v-for="b in baseCandidates" :key="b.id" :value="b.id">
+                {{ b.name }}（{{ b.paramsCount ? formatParams(b.paramsCount) : '参数量未知' }}）
+              </option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="ft-label">运行环境</span>
+            <select v-model="mergeEnvId" class="ft-input mt-1">
+              <option value="" disabled>请选择环境</option>
+              <option v-for="e in envStore.items.filter((x) => x.status === 'ready')" :key="e.id" :value="e.id">
+                {{ e.name }}（Python {{ e.pythonVersion ?? '?' }}）
+              </option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="ft-label">输出精度</span>
+            <select v-model="mergeDtype" class="ft-input mt-1">
+              <option value="bfloat16">bfloat16</option>
+              <option value="float16">float16</option>
+              <option value="float32">float32（体积翻倍）</option>
+            </select>
+          </label>
+          <div class="flex items-end">
+            <button
+              class="ft-btn ft-btn-primary w-full text-2xs"
+              :disabled="merging || (mergeJob != null && (mergeJob.state === 'QUEUED' || mergeJob.state === 'RUNNING'))"
+              @click="startMerge"
+            >
+              {{ merging ? '提交中…' : '开始合并' }}
+            </button>
+          </div>
+        </div>
+
+        <p v-if="mergeAdapter.baseModel" class="mt-2 truncate text-[10px] text-muted">
+          adapter 记录的基座：<span class="font-mono">{{ mergeAdapter.baseModel }}</span>
+        </p>
+
+        <div v-if="mergeJob" class="mt-2.5">
+          <div class="mb-1 flex items-center justify-between text-[10px]">
+            <span :class="mergeJob.state === 'FAILED' ? 'text-bad' : mergeJob.state === 'COMPLETED' ? 'text-ok' : 'text-info'">
+              {{ mergeJob.stage }}
+              <template v-if="mergeJob.state === 'RUNNING'">· {{ mergeJob.progress }}%</template>
+            </span>
+            <span class="text-muted">{{ mergeJob.state }}</span>
+          </div>
+          <div class="h-1 overflow-hidden rounded bg-secondary">
+            <div
+              class="h-full transition-[width] duration-500"
+              :class="mergeJob.state === 'FAILED' ? 'bg-bad' : mergeJob.state === 'COMPLETED' ? 'bg-ok' : 'bg-accent'"
+              :style="{ width: `${mergeJob.state === 'FAILED' ? 100 : mergeJob.progress}%` }"
+            />
+          </div>
+          <p v-if="mergeJob.errorMessage" class="mt-1 text-[10px] leading-relaxed text-bad">{{ mergeJob.errorMessage }}</p>
+          <p v-else-if="mergeJob.state === 'COMPLETED'" class="mt-1 text-[10px] text-ok">
+            已生成并加入模型库，可在下方列表查看（类型为「合并模型」）
+          </p>
+          <p class="mt-1 truncate text-[10px] text-muted" :title="mergeJob.outputPath">输出：{{ mergeJob.outputPath }}</p>
+        </div>
+      </div>
+
       <table v-if="models.items.length" class="ft-table">
         <thead>
           <tr>
             <th>名称</th>
-            <th class="w-[104px]">类型</th>
+            <th class="w-[112px]">类型</th>
             <th class="w-[168px]">架构</th>
             <th class="w-[92px] text-right">参数量</th>
             <th class="w-[58px]">精度</th>
@@ -108,7 +272,7 @@ function toggleExpand(id: string): void {
               <td class="truncate font-mono text-[11px] text-muted" :title="m.architecture ?? ''">{{ m.architecture ?? '—' }}</td>
               <td class="text-right">
                 <span class="font-mono text-[11px] text-ink">{{ formatParams(m.paramsCount) }}</span>
-                <p class="text-[10px]" :class="m.paramsSource === 'index' ? 'text-ok' : 'text-muted'">
+                <p class="whitespace-nowrap text-[10px]" :class="m.paramsSource === 'index' ? 'text-ok' : 'text-muted'">
                   {{ m.paramsSource === 'index' ? '索引精确' : m.paramsSource === 'config-estimate' ? '配置推算' : '未知' }}
                 </p>
               </td>
@@ -116,6 +280,13 @@ function toggleExpand(id: string): void {
               <td class="text-[10px] text-muted">{{ m.quantization ?? '—' }}</td>
               <td class="text-right">
                 <div class="flex justify-end gap-1 whitespace-nowrap">
+                  <button
+                    v-if="m.kind === 'lora_adapter'"
+                    class="ft-btn ft-btn-ghost text-2xs"
+                    @click.stop="openMerge(m)"
+                  >
+                    <Layers :size="11" /> 合并
+                  </button>
                   <button class="ft-btn ft-btn-ghost text-2xs" :disabled="models.busy" @click.stop="models.reimport(m.id)">
                     重扫描
                   </button>

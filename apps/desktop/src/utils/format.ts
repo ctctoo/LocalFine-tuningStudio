@@ -86,6 +86,7 @@ export function formatParams(count: number | null | undefined): string {
   if (count >= 1e12) return `${(count / 1e12).toFixed(2)}T`;
   if (count >= 1e9) return `${(count / 1e9).toFixed(2)}B`;
   if (count >= 1e6) return `${(count / 1e6).toFixed(0)}M`;
+  if (count >= 1e3) return `${(count / 1e3).toFixed(0)}K`;
   return `${count}`;
 }
 

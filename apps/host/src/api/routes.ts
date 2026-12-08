@@ -22,6 +22,7 @@ import {
 } from '../store/repos.js';
 import type { DatasetService, ModelService } from '../datasets/service.js';
 import type { TaskManager } from '../tasks/manager.js';
+import type { MergeManager, CreateMergeInput } from '../tasks/merge.js';
 import { currentSchemaVersion } from '../store/migrate.js';
 import type { Router } from './router.js';
 import { safeJoin } from '../util/paths.js';
@@ -41,6 +42,7 @@ export interface CoreContext {
   models: ModelService;
   datasets: DatasetService;
   tasks: TaskManager;
+  merges: MergeManager;
   startedAt: number;
   /** 最近一次探测报告（Providers 已根据它刷新） */
   probe: ProbeReport | null;
@@ -293,6 +295,15 @@ export function registerRoutes(router: Router, ctx: CoreContext): void {
       const limit = Number(query.get('limit') ?? 100);
       return { tasks: taskRepo.list(ctx.db, Number.isFinite(limit) ? limit : 100).map(toTaskDTO) };
     })
+    /* --------------------------------- Adapter 合并 -------------------------------- */
+    .add('GET', '/api/merges', () => ({ merges: ctx.merges.list() }))
+    .add('POST', '/api/merges', async ({ body }) => {
+      const b = (body ?? {}) as CreateMergeInput;
+      if (!b.adapterModelId) throw new FtError('FT_E2002', '缺少 adapterModelId');
+      return { merge: await ctx.merges.create(b) };
+    })
+    .add('GET', '/api/merges/:id', ({ params }) => ({ merge: ctx.merges.get(params.id as string) }))
+    .add('POST', '/api/merges/:id/cancel', async ({ params }) => ({ merge: await ctx.merges.cancel(params.id as string) }))
     .add('GET', '/api/capabilities/:runtimeId', ({ params }) => {
       const id = params.runtimeId as string;
       const runtime = ctx.probe ? ctx.providers.dtoList(ctx.probe).find((r) => r.id === id) : null;
