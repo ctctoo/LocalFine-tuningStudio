@@ -97,6 +97,15 @@ curl -X POST http://127.0.0.1:7317/api/environments/attach \
 POST /api/models/import  {"path":"D:\\models\\Qwen2.5-7B-Instruct","name":"qwen"}
 ```
 
+**WSL 内的模型**：路径填 Linux 视角（如 `/home/chan/models/Qwen2.5-7B`），并带 `distro`：
+
+```
+POST /api/models/import  {"path":"/home/chan/models/Qwen2.5-7B","distro":"Ubuntu","name":"qwen-wsl"}
+```
+
+系统通过 `\\wsl.localhost\<distro>\...` 只读映射解析文件，数据库保存 Linux 路径，
+训练时直接在该路径上执行。LoRA adapter 目录（只有 `adapter_config.json`、没有 `config.json`）同样可导入。
+
 系统实际读取的内容：
 
 - `config.json` → 架构、hidden_size、层数、vocab、dtype、量化配置
