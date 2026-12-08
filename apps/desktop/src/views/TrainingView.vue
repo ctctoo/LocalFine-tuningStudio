@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
-import { Info, Lock, Sparkles } from 'lucide-vue-next';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { AlertTriangle, Info, Lock, Sparkles } from 'lucide-vue-next';
 import { capabilityOf } from '@ft/protocol';
 import Panel from '@/components/Panel.vue';
 import StatusPill from '@/components/StatusPill.vue';
@@ -8,7 +8,7 @@ import { useSystemStore } from '@/stores/system';
 import { useModelStore } from '@/stores/models';
 import { useDatasetStore } from '@/stores/datasets';
 import { useEnvironmentStore } from '@/stores/environments';
-import { useRouter } from 'vue-router';
+import { RouterLink, useRouter } from 'vue-router';
 import { api } from '@/api/client';
 import { useUiStore } from '@/stores/ui';
 import { PRESETS, estimateVram, riskOf, type Method } from '@/utils/vram';
@@ -25,10 +25,40 @@ const selectedModelId = ref('');
 const selectedDatasetId = ref('');
 const selectedEnvId = ref('');
 const submitting = ref(false);
+const datasetVersionCount = ref<number | null>(null);
+const datasetChecking = ref(false);
+let versionSeq = 0;
+
+/** 训练需要 dataset_versions 里的 train_path；导入 ≠ 可用，必须先生成训练文件。 */
+async function loadDatasetVersions(id: string): Promise<void> {
+  if (!id) {
+    datasetVersionCount.value = null;
+    return;
+  }
+  const seq = ++versionSeq;
+  datasetChecking.value = true;
+  try {
+    const data = await api<{ versions: unknown[] }>(`/api/datasets/${encodeURIComponent(id)}/versions`);
+    if (seq === versionSeq) datasetVersionCount.value = data.versions.length;
+  } catch {
+    if (seq === versionSeq) datasetVersionCount.value = null;
+  } finally {
+    if (seq === versionSeq) datasetChecking.value = false;
+  }
+}
+
+watch(selectedDatasetId, (id) => void loadDatasetVersions(id), { immediate: true });
+
+/** 只有在确认"零版本"时才阻断，未探测完成不误伤 */
+const datasetBlocked = computed(() => datasetVersionCount.value === 0);
 
 async function createAndStart(): Promise<void> {
   if (!selectedEnvId.value || !selectedModelId.value || !selectedDatasetId.value) {
     ui.toast('warn', '请先选择运行环境、模型与数据集');
+    return;
+  }
+  if (datasetBlocked.value) {
+    ui.toast('warn', '该数据集还没有训练文件', '请先到数据集页执行「生成训练文件」');
     return;
   }
   submitting.value = true;
@@ -177,7 +207,18 @@ const qloraBlocked = computed(() => method.value === 'qlora' && bnbCap.value?.le
                   {{ d.name }}（{{ d.sampleCount }} 条）
                 </option>
               </select>
-              <span class="mt-0.5 block text-[10px] text-muted">训练使用该数据集最新生成的版本文件</span>
+              <span v-if="datasetChecking" class="mt-0.5 block text-[10px] text-muted">正在检查训练文件…</span>
+              <RouterLink
+                v-else-if="datasetBlocked"
+                to="/datasets"
+                class="mt-0.5 flex items-center gap-1 text-[10px] text-warn hover:underline"
+              >
+                <AlertTriangle :size="10" /> 还没有训练文件，去数据集页生成
+              </RouterLink>
+              <span v-else-if="datasetVersionCount" class="mt-0.5 block text-[10px] text-ok">
+                已有 {{ datasetVersionCount }} 个版本，训练使用最新版本
+              </span>
+              <span v-else class="mt-0.5 block text-[10px] text-muted">训练使用该数据集最新生成的版本文件</span>
             </label>
             <label class="block">
               <span class="ft-label">运行环境</span>
@@ -379,7 +420,12 @@ const qloraBlocked = computed(() => method.value === 'qlora' && bnbCap.value?.le
             </p>
           </div>
 
-          <button class="ft-btn ft-btn-primary mt-3 w-full" :disabled="submitting" @click="createAndStart">
+          <button
+            class="ft-btn ft-btn-primary mt-3 w-full"
+            :disabled="submitting || datasetBlocked"
+            :title="datasetBlocked ? '该数据集还没有训练文件，请先在数据集页生成' : ''"
+            @click="createAndStart"
+          >
             {{ submitting ? '启动中…' : '创建并启动训练' }}
           </button>
           <p class="mt-1.5 text-center text-[10px] text-muted">磁盘剩余 {{ system.report?.disks.value?.[0] ? formatBytes(system.report.disks.value[0].freeBytes) : '—' }}</p>
