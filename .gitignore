@@ -17,6 +17,8 @@ apps/desktop/dist/
 apps/host/dist/
 packages/protocol/dist/
 src-tauri/target/
+# 打包产物（node scripts/package.mjs 可重建，不入库）
+release/
 
 # 工作区本地数据（记忆、会话缓存等），不属于交付物
 .workbuddy/

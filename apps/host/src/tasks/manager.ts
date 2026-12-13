@@ -22,6 +22,7 @@ import type { EventBus } from '../events/bus.js';
 import type { AppPaths } from '../util/paths.js';
 import { safeJoin } from '../util/paths.js';
 import { createLogger } from '../logger.js';
+import { describeProbe, probeArchitecture } from '../models/probe-arch.js';
 import { fingerprintSource, normalizeQuant, quantForFingerprint } from './quant.js';
 
 const log = createLogger('tasks');
@@ -230,6 +231,24 @@ export class TaskManager {
       }
       log.info('qlora preflight ok', { bitsandbytes: probe.stdout.trim() });
     }
+
+    // 架构可加载性：架构名只是字符串，正则分不清「Qwen3.5 多模态统一配置（可训）」与
+    // 「Llava 视觉到文本（不可训）」——两者 config 形状几乎一样。直接问 transformers，
+    // 只读 config，几百毫秒，比让用户在加载权重几十秒后才看到报错要好。
+    const archProbe = await probeArchitecture(provider, pythonPath, this.workerDir, paths.model);
+    if (archProbe.ok && archProbe.supported === false) {
+      throw new FtError(
+        'FT_E4003',
+        `${archProbe.configClass ?? '该模型'} 无法用 AutoModelForCausalLM 加载，当前引擎不能训练它`,
+        `${describeProbe(archProbe)}${archProbe.detail ? `。${archProbe.detail}` : ''}。建议换用纯文本 CausalLM 模型`,
+      );
+    }
+    if (!archProbe.ok) {
+      log.warn('arch probe inconclusive, continue', { taskId: id, reason: archProbe.reason });
+    } else {
+      log.info('arch probe ok', { taskId: id, causalClass: archProbe.causalClass });
+    }
+
     const status = this.supervisor.getStatus();
     const readyPython = (status.ready as { python?: string } | null)?.python;
     if (status.state !== 'ready' || readyPython !== pythonPath) {

@@ -23,7 +23,11 @@ import traceback
 from typing import Any
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+# 关闭 transformers 5.x 的 hub kernels：from_pretrained 默认 use_kernels=True，
+# 会在加载过程中解析并拉取预编译 kernel（如 kernels-community/fla）。离线环境下这一步
+# 直接抛 ValueError；等加载后再 set_use_kernels(False) 已经来不及。
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 DTYPES = {"bfloat16": "bfloat16", "float16": "float16", "float32": "float32"}

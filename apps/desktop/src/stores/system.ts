@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import type { ProbeReport, RuntimeDTO, TaskDTO } from '@ft/protocol';
 import { ApiError, EventSocket, api, type BootstrapInfo, type SocketState } from '@/api/client';
+import { publishLiveEvent } from '@/utils/live-events';
 import { useEnvironmentStore } from './environments';
 
 interface SystemState {
@@ -116,6 +117,7 @@ export const useSystemStore = defineStore('system', {
 
     handleEvent(event: string, payload: unknown): void {
       const envStore = useEnvironmentStore();
+      publishLiveEvent(event, payload);
       switch (event) {
         case 'probe_started':
           this.loadingProbe = true;

@@ -16,12 +16,13 @@ from . import __version__
 from .checks import environment_check
 from .engines import DEFAULT_ENGINE, registry
 from .engines.base import TrainRequest
+from .eval_runner import EvalRunner
 from .events import Emitter, log_stderr
 from .runner import TaskRunner
 
 
 def _capabilities() -> list[str]:
-    caps: list[str] = ["dataset", "environment_check", "training"]
+    caps: list[str] = ["dataset", "environment_check", "training", "batch_eval"]
     for name, engine_cls in registry.items():
         try:
             status = engine_cls().check_available()
@@ -68,6 +69,7 @@ class Worker:
         self.emitter = emitter
         self.running = True
         self.runner = TaskRunner(emitter)
+        self.eval_runner = EvalRunner(emitter)
         self._handlers: dict[str, Callable[[dict[str, Any], str], dict[str, Any] | None]] = {
             "ping": self._ping,
             "environment_check": self._env_check,
@@ -75,6 +77,8 @@ class Worker:
             "start_task": self._start_task,
             "resume_task": self._resume_task,
             "stop_task": self._stop_task,
+            "start_eval": self._start_eval,
+            "stop_eval": self._stop_eval,
             "shutdown": self._shutdown,
         }
 
@@ -163,10 +167,44 @@ class Worker:
         result = self.runner.stop(mode)
         return {"of": cmd_id, "payload": result}
 
+    def _start_eval(self, payload: dict[str, Any], cmd_id: str) -> dict[str, Any]:
+        eval_id = str(payload.get("eval_id") or "")
+        if not eval_id:
+            return {"of": cmd_id, "payload": {"started": False, "error_code": "FT-E2002", "message": "缺少 eval_id"}}
+        if self.runner.is_running():
+            return {"of": cmd_id, "payload": {"started": False, "error_code": "FT-E2001", "message": "训练任务运行中，不能同时评估"}}
+        model = str(payload.get("model") or "")
+        eval_file = str(payload.get("eval_file") or "")
+        for key, path in (("model", model), ("eval_file", eval_file)):
+            if not path or not _exists(path):
+                return {"of": cmd_id, "payload": {"started": False, "error_code": "FT-E2002", "message": f"路径不可读: {key}={path}"}}
+        runs = payload.get("runs") or []
+        if not isinstance(runs, list) or not runs:
+            return {"of": cmd_id, "payload": {"started": False, "error_code": "FT-E2002", "message": "缺少 runs"}}
+        for run in runs:
+            adapter = run.get("adapter") if isinstance(run, dict) else None
+            if adapter and not _exists(str(adapter)):
+                return {"of": cmd_id, "payload": {"started": False, "error_code": "FT-E2002", "message": f"Adapter 路径不可读: {adapter}"}}
+        result = self.eval_runner.start(
+            eval_id,
+            model,
+            eval_file,
+            runs,
+            int(payload.get("max_len") or 128),
+            int(payload.get("gen_count") or 2),
+        )
+        return {"of": cmd_id, "payload": result}
+
+    def _stop_eval(self, _payload: dict[str, Any], cmd_id: str) -> dict[str, Any]:
+        return {"of": cmd_id, "payload": self.eval_runner.stop()}
+
     def _shutdown(self, _payload: dict[str, Any], cmd_id: str) -> dict[str, Any]:
         if self.runner.is_running():
             log_stderr("[worker] shutdown while training: stopping runner")
             self.runner.stop("checkpoint")
+        if self.eval_runner.is_running():
+            log_stderr("[worker] shutdown while evaluating: stopping eval runner")
+            self.eval_runner.stop()
         self.running = False
         return {"of": cmd_id, "payload": {"bye": True}}
 

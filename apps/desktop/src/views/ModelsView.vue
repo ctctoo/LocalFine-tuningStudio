@@ -11,11 +11,44 @@ import { api } from '@/api/client';
 import { MODEL_KIND_META, formatBytes, formatParams, formatTime } from '@/utils/format';
 
 const models = useModelStore();
-const ui = useUiStore();
-const importPath = ref('');
+const ui = useUiStore();const importPath = ref('');
 const importDistro = ref('Ubuntu');
 const expanded = ref<string | null>(null);
 const envStore = useEnvironmentStore();
+
+interface ArchProbeResult {
+  ok: boolean;
+  supported: boolean | null;
+  configClass: string | null;
+  causalClass: string | null;
+  transformers: string | null;
+  reason?: string;
+  detail?: string;
+}
+
+/** 架构能否训练：交给 transformers 的映射表回答，不靠架构名猜。 */
+const probing = ref<string | null>(null);
+const probeResults = ref<Record<string, { summary: string; probe: ArchProbeResult }>>({});
+
+async function probeTrainable(m: { id: string }): Promise<void> {
+  probing.value = m.id;
+  try {
+    const data = await api<{ probe: ArchProbeResult; summary: string }>(`/api/models/${m.id}/probe-trainable`, {
+      method: 'POST',
+      json: {},
+    });
+    probeResults.value[m.id] = { summary: data.summary, probe: data.probe };
+    ui.toast(
+      data.probe.supported === true ? 'ok' : data.probe.supported === false ? 'warn' : 'info',
+      '架构探测完成',
+      data.summary,
+    );
+  } catch (e) {
+    ui.toast('bad', '探测失败', (e as Error).message);
+  } finally {
+    probing.value = null;
+  }
+}
 
 interface MergeJob {
   id: string;
@@ -529,7 +562,15 @@ function toggleExpand(id: string): void {
               <td class="text-right">
                 <span class="font-mono text-[11px] text-ink">{{ formatParams(m.paramsCount) }}</span>
                 <p class="whitespace-nowrap text-[10px]" :class="m.paramsSource === 'index' ? 'text-ok' : 'text-muted'">
-                  {{ m.paramsSource === 'index' ? '索引精确' : m.paramsSource === 'config-estimate' ? '配置推算' : '未知' }}
+                  {{
+                    m.paramsSource === 'index'
+                      ? '索引精确'
+                      : m.paramsSource === 'manifest'
+                        ? '合并清单'
+                        : m.paramsSource === 'config-estimate'
+                          ? '配置推算'
+                          : '未知'
+                  }}
                 </p>
               </td>
               <td class="font-mono text-[10px] text-muted">{{ m.dtype ?? '—' }}</td>
@@ -593,6 +634,25 @@ function toggleExpand(id: string): void {
                     <ul v-if="m.warnings.length" class="mt-2 space-y-1">
                       <li v-for="(w, i) in m.warnings" :key="i" class="text-[10px] leading-relaxed text-warn">· {{ w }}</li>
                     </ul>
+                    <div class="mt-2 flex flex-wrap items-center gap-2">
+                      <button class="ft-btn ft-btn-ghost h-[20px] px-1.5 text-[10px]" :disabled="probing === m.id" @click="probeTrainable(m)">
+                        {{ probing === m.id ? '探测中…' : '验证能否训练' }}
+                      </button>
+                      <span
+                        v-if="probeResults[m.id]"
+                        class="text-[10px] leading-relaxed"
+                        :class="
+                          probeResults[m.id]!.probe.supported === true
+                            ? 'text-ok'
+                            : probeResults[m.id]!.probe.supported === false
+                              ? 'text-bad'
+                              : 'text-muted'
+                        "
+                        :title="probeResults[m.id]!.probe.detail ?? ''"
+                      >
+                        {{ probeResults[m.id]!.summary }}
+                      </span>
+                    </div>
                   </div>
                 </div>
               </td>

@@ -7,8 +7,10 @@ import {
   BrainCircuit,
   Database,
   FlaskConical,
+  Gauge,
   LayoutDashboard,
   ListChecks,
+  MessageSquare,
   Settings,
   Terminal,
 } from 'lucide-vue-next';
@@ -25,6 +27,8 @@ const groups = [
       { to: '/training', name: 'training', label: '训练配置', icon: BrainCircuit },
       { to: '/tasks', name: 'tasks', label: '任务', icon: ListChecks },
       { to: '/experiments', name: 'experiments', label: '实验', icon: FlaskConical },
+      { to: '/evaluations', name: 'evaluations', label: '评估', icon: Gauge },
+      { to: '/runner', name: 'runner', label: '运行模型', icon: MessageSquare },
     ],
   },
   {

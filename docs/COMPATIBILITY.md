@@ -23,7 +23,7 @@
 | 项 | 实测值 | 来源 |
 |---|---|---|
 | 发行版 | `Ubuntu`（WSL2） | `\\wsl.localhost\Ubuntu\` 可访问 |
-| 已有训练环境 | `/home/chan/pytorch`（uv 项目，venv 在 `.venv`） | 目录结构 + `pyvenv.cfg` |
+| 已有训练环境 | `/home/<user>/pytorch`（uv 项目，venv 在 `.venv`） | 目录结构 + `pyvenv.cfg` |
 | Python | 3.11（uv 托管 `cpython-3.11-linux-x86_64-gnu`） | `pyvenv.cfg` |
 | uv | 0.13.13 | `pyvenv.cfg` 的 `uv =` 字段 |
 | torch | **2.15.0+cu132（CUDA 13.2）** | `torch/version.py` 的 `cuda` 字段 |

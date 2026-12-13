@@ -163,7 +163,7 @@ export interface ModelDetailDTO extends ModelDTO {
   vocabSize: number | null;
   intermediateSize: number | null;
   /** 参数量来源：index 精确合计 / 配置推算 / 无 */
-  paramsSource: 'index' | 'config-estimate' | 'none';
+  paramsSource: 'index' | 'manifest' | 'config-estimate' | 'none';
   adapter: { r: number | null; alpha: number | null; targetModules: string[]; baseModel: string | null } | null;
   warnings: string[];
   importedAt: string;
@@ -293,4 +293,130 @@ export interface ExperimentRecordDTO {
   finalLoss: number | null;
   bestEvalLoss: number | null;
   notes: string | null;
+}
+
+/* ------------------------------- Phase 4 评估 DTO ------------------------------- */
+
+export type EvaluationState = 'CREATED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED';
+
+export interface EvalSampleResult {
+  index: number;
+  instruction: string;
+  promptTokens: number;
+  answerTokens: number;
+  fullLoss: number;
+  responseLoss: number;
+}
+
+export interface EvalVariantResult {
+  variant: 'base' | 'adapter';
+  samples: number;
+  fullLoss: number;
+  responseLoss: number;
+  responsePpl: number;
+  elapsed: number;
+  perSample: EvalSampleResult[];
+}
+
+export interface EvalGeneration {
+  variant: 'base' | 'adapter';
+  index: number;
+  instruction: string;
+  generated: string;
+}
+
+export interface EvaluationResults {
+  variants: EvalVariantResult[];
+  generations: EvalGeneration[];
+}
+
+export interface EvaluationOptions {
+  maxLen: number;
+  genCount: number;
+  compareBase: boolean;
+}
+
+export interface EvaluationDTO {
+  id: string;
+  taskId: string | null;
+  modelId: string | null;
+  environmentId: string | null;
+  runtimeId: string | null;
+  datasetVersionId: string | null;
+  state: EvaluationState;
+  modelName: string | null;
+  datasetName: string | null;
+  environmentName: string | null;
+  /** runtime 视角路径（WSL 时为 Linux 路径） */
+  adapterPath: string | null;
+  evalPath: string | null;
+  options: EvaluationOptions;
+  results: EvaluationResults | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+/* ------------------------------- 运行模型（Playground） ------------------------------- */
+
+export type RunnerState = 'LOADING' | 'READY' | 'BUSY' | 'FAILED' | 'CLOSED';
+
+export interface RunnerParams {
+  maxNewTokens: number;
+  temperature: number;
+  topP: number;
+  repetitionPenalty: number;
+  /** 上下文窗口（token）；实际生效值会被模型的 max_position_embeddings 夹住 */
+  maxContext: number;
+  template: 'auto' | 'chat' | 'alpaca';
+}
+
+export interface RunnerMessageDTO {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  createdAt: string;
+  newTokens: number | null;
+  promptTokens: number | null;
+  elapsedSeconds: number | null;
+  tokensPerSecond: number | null;
+  template: string | null;
+  stopped: boolean;
+  error: string | null;
+}
+
+export interface RunnerSessionDTO {
+  id: string;
+  state: RunnerState;
+  modelId: string;
+  modelName: string;
+  adapterModelId: string | null;
+  adapterName: string | null;
+  environmentId: string;
+  runtimeId: string;
+  /** runtime 视角的基座路径（WSL 时是 Linux 路径） */
+  modelPath: string | null;
+  system: string;
+  params: RunnerParams;
+  messages: RunnerMessageDTO[];
+  /** 正在流式输出、尚未落定为消息的文本 */
+  pending: string;
+  pendingId: string | null;
+  device: string | null;
+  dtype: string;
+  /** auto 解析后实际使用的模板 */
+  templateUsed: string | null;
+  hasChatTemplate: boolean | null;
+  /** 最近一次生成实际送进模型的文本（模板错配的排查依据） */
+  lastPrompt: string | null;
+  loadSeconds: number | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  warnings: string[];
+  createdAt: string;
+  loadedAt: string | null;
+  closedAt: string | null;
+  logPath: string;
 }

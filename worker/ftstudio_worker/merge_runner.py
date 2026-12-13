@@ -21,7 +21,11 @@ import traceback
 from typing import Any
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+# 关闭 transformers 5.x 的 hub kernels：from_pretrained 默认 use_kernels=True，
+# 会在加载过程中解析并拉取预编译 kernel（如 kernels-community/fla）。离线环境下这一步
+# 直接抛 ValueError；等加载后再 set_use_kernels(False) 已经来不及。
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 DTYPES = {"bfloat16": "bfloat16", "float16": "float16", "float32": "float32"}
@@ -77,7 +81,11 @@ def main(argv: list[str]) -> int:
 
     dtype = getattr(torch, DTYPES.get(dtype_name, "bfloat16"))
 
-    # ---- 架构门槛：合并只对 decoder-only 有意义 ----
+    # ---- 架构门槛：只拦明显不可能合并的结构，不用架构名否定"统一多模态配置" ----
+    # Qwen3.5 的 Qwen3_5ForConditionalGeneration 带 text_config，AutoModelForCausalLM 会加载成
+    # Qwen3_5ForCausalLM（纯文本塔），可以正常 merge；而 Llava 这类同样带 text_config 的
+    # 视觉到文本结构并没有 CausalLM 映射。两者用名字区分不了，所以这里只拦「确定不行」的，
+    # 剩下的交给加载结果回答。
     try:
         base_cfg = AutoConfig.from_pretrained(base_path, trust_remote_code=False)
     except Exception as exc:
@@ -85,28 +93,45 @@ def main(argv: list[str]) -> int:
 
     archs = list(getattr(base_cfg, "architectures", None) or [])
     arch = archs[0] if archs else ""
-    if arch and not (arch.endswith("ForCausalLM") or arch.endswith("LMHeadModel")):
+    has_text_config = getattr(base_cfg, "text_config", None) is not None
+    hard_block = (
+        arch.endswith("ForVision2Seq")
+        or arch.endswith("ForImageTextToText")
+        or arch.endswith("ForSeq2SeqLM")
+        or arch.endswith("ForSpeechSeq2Seq")
+        or (arch.endswith("ForConditionalGeneration") and not has_text_config)
+    )
+    if arch and hard_block:
         return fail(
             "FT_E4001",
-            f"基座架构 {arch} 不是 CausalLM，无法用当前引擎合并",
-            "请选择纯文本 CausalLM 基座（如 Qwen2.5-0.5B-Instruct）",
+            f"基座架构 {arch} 不是 decoder-only 语言模型，无法用当前引擎合并",
+            "请选择 CausalLM 结构的基座（编码器-解码器 / 视觉到文本模型不在合并支持范围内）",
         )
-    mark("checked", architecture=arch or None)
+    mark("checked", architecture=arch or None, has_text_config=has_text_config)
 
     # ---- 加载 ----
     t0 = time.time()
     try:
         tokenizer_src = adapter_path if os.path.exists(os.path.join(adapter_path, "tokenizer.json")) else base_path
         tokenizer = AutoTokenizer.from_pretrained(tokenizer_src, trust_remote_code=False)
-        model = AutoModelForCausalLM.from_pretrained(
-            base_path,
-            torch_dtype=dtype,
-            low_cpu_mem_usage=True,
-            device_map="cpu",
-            trust_remote_code=False,
-        )
+        try:
+            model = AutoModelForCausalLM.from_pretrained(
+                base_path,
+                dtype=dtype,
+                low_cpu_mem_usage=True,
+                device_map="cpu",
+                trust_remote_code=False,
+            )
+        except TypeError:
+            model = AutoModelForCausalLM.from_pretrained(
+                base_path,
+                torch_dtype=dtype,
+                low_cpu_mem_usage=True,
+                device_map="cpu",
+                trust_remote_code=False,
+            )
     except Exception as exc:
-        return fail("FT_E2003", "基座模型加载失败（显存/内存不足或文件不完整）", str(exc))
+        return fail("FT_E2003", "基座模型加载失败", f"{type(exc).__name__}: {exc}"[:500])
     params = sum(p.numel() for p in model.parameters())
     mark("base_loaded", seconds=round(time.time() - t0, 1), params=params)
 
@@ -120,6 +145,16 @@ def main(argv: list[str]) -> int:
     except Exception as exc:
         return fail("FT_E2003", "adapter 合并失败（adapter 与基座不匹配？）", str(exc))
     mark("merged", seconds=round(time.time() - t0, 1), params=sum(p.numel() for p in merged.parameters()))
+
+    # 产物是纯文本塔，config 里的 architectures 应改成实际类名（如 Qwen3_5ForCausalLM）。
+    # 否则下次导入/加载仍按多模态配置处理，误报「不是 CausalLM」，也让人以为合并没成功。
+    text_arch = type(merged).__name__
+    previous_arch = arch or None
+    try:
+        merged.config.architectures = [text_arch]
+        mark("arch_normalized", architecture=text_arch, previous=previous_arch)
+    except Exception as exc:
+        mark("arch_normalize_failed", detail=str(exc))
 
     # ---- 保存 ----
     t0 = time.time()
@@ -137,9 +172,14 @@ def main(argv: list[str]) -> int:
     if verify:
         t0 = time.time()
         try:
-            reloaded = AutoModelForCausalLM.from_pretrained(
-                out_dir, torch_dtype=dtype, low_cpu_mem_usage=True, device_map="cpu"
-            )
+            try:
+                reloaded = AutoModelForCausalLM.from_pretrained(
+                    out_dir, dtype=dtype, low_cpu_mem_usage=True, device_map="cpu"
+                )
+            except TypeError:
+                reloaded = AutoModelForCausalLM.from_pretrained(
+                    out_dir, torch_dtype=dtype, low_cpu_mem_usage=True, device_map="cpu"
+                )
             reloaded.eval()
             tok2 = AutoTokenizer.from_pretrained(out_dir, trust_remote_code=False)
             batch = tok2("merge check", return_tensors="pt")
@@ -164,7 +204,7 @@ def main(argv: list[str]) -> int:
         manifest = {
             "baseModel": base_path,
             "adapter": adapter_path,
-            "architecture": arch or None,
+            "architecture": text_arch,
             "dtype": dtype_name,
             "paramsCount": params,
             "verified": verified,
@@ -172,7 +212,7 @@ def main(argv: list[str]) -> int:
             "elapsedSeconds": round(time.time() - started, 1),
             "files": files,
             "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "note": "LoRA adapter 已合并进基座；此目录可直接作为模型目录加载",
+            "note": "LoRA adapter 已合并进基座；architectures 已改写为实际的 CausalLM 类名，可直接作为模型目录加载",
         }
         with open(os.path.join(out_dir, "merge_manifest.json"), "w", encoding="utf-8") as fh:
             json.dump(manifest, fh, ensure_ascii=False, indent=2)

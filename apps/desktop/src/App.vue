@@ -32,7 +32,7 @@ async function refresh(): Promise<void> {
     <AppSidebar>
       <template #footer>
         <div class="flex items-center justify-between">
-          <span>v0.1.0 · Phase 1</span>
+          <span>v0.1.0</span>
           <span class="flex items-center gap-1.5">
             <span class="status-dot" :class="system.connected ? 'bg-ok' : 'bg-bad'" />
             {{ system.connected ? 'Core 已连接' : 'Core 离线' }}

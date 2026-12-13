@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Db } from './driver.js';
 import { currentSchemaVersion, loadMigrations, runMigrations } from './migrate.js';
-import { environmentRepo, taskWriteRepo, toEnvironmentDTO } from './repos.js';
+import { environmentRepo, evalRepo, taskWriteRepo, toEnvironmentDTO } from './repos.js';
 import { canTransition, IllegalTransitionError } from '@ft/protocol';
 
 function freshDb(): Db {
@@ -38,7 +38,7 @@ describe('数据库迁移', () => {
     const tables = db
       .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'")
       .map((r) => r.name);
-    for (const t of ['projects', 'runtimes', 'environments', 'models', 'datasets', 'dataset_versions', 'training_tasks', 'training_configs', 'training_metrics', 'checkpoints', 'experiment_records']) {
+    for (const t of ['projects', 'runtimes', 'environments', 'models', 'datasets', 'dataset_versions', 'training_tasks', 'training_configs', 'training_metrics', 'checkpoints', 'experiment_records', 'evaluations']) {
       expect(tables).toContain(t);
     }
     db.close();
@@ -133,6 +133,65 @@ describe('训练指标 upsert', () => {
     );
     expect(row?.loss).toBeCloseTo(6.25, 6);
     expect(row?.eval_loss).toBeCloseTo(6.2, 6);
+    db.close();
+  });
+});
+
+describe('评估仓储', () => {
+  it('创建 → 运行 → 结果落库 → 完成', () => {
+    const db = freshDb();
+    runMigrations(db);
+    const id = evalRepo.create(db, {
+      taskId: null,
+      modelId: 'mdl_x',
+      environmentId: 'env_x',
+      runtimeId: 'rt_wsl:Ubuntu',
+      datasetVersionId: 'dsv_x',
+      adapterPath: '/mnt/d/data/tasks/tsk_x/output/adapter',
+      evalPath: '/mnt/d/data/datasets/ds_x/v1/val.jsonl',
+      options: { maxLen: 128, genCount: 2, compareBase: true },
+      logPath: 'D:/data/tasks/evl_x/eval.log',
+    });
+    expect(evalRepo.get(db, id)?.state).toBe('CREATED');
+
+    evalRepo.setState(db, id, 'RUNNING');
+    const running = evalRepo.get(db, id);
+    expect(running?.state).toBe('RUNNING');
+    expect(running?.started_at).toBeTruthy();
+
+    evalRepo.setResults(db, id, JSON.stringify({ variants: [{ variant: 'base', fullLoss: 6.2 }], generations: [] }));
+    evalRepo.setState(db, id, 'COMPLETED');
+    const done = evalRepo.get(db, id);
+    expect(done?.state).toBe('COMPLETED');
+    expect(done?.finished_at).toBeTruthy();
+    expect(JSON.parse(done?.results_json ?? '{}').variants[0].fullLoss).toBe(6.2);
+    db.close();
+  });
+
+  it('失败记录错误码；byState 只返回运行中的评估', () => {
+    const db = freshDb();
+    runMigrations(db);
+    const input = {
+      taskId: null,
+      modelId: null,
+      environmentId: 'env_x',
+      runtimeId: 'rt_win',
+      datasetVersionId: null,
+      adapterPath: null,
+      evalPath: 'D:/data/val.jsonl',
+      options: {},
+      logPath: '',
+    };
+    const a = evalRepo.create(db, input);
+    const b = evalRepo.create(db, input);
+    evalRepo.setState(db, a, 'RUNNING');
+    evalRepo.setState(db, b, 'FAILED', { errorCode: 'FT-E2002', errorMessage: '评估进程退出码 1' });
+
+    expect(evalRepo.byState(db, ['RUNNING']).map((r) => r.id)).toEqual([a]);
+    expect(evalRepo.get(db, b)?.error_message).toContain('退出码');
+    // 重新运行时清掉上一轮错误
+    evalRepo.setState(db, b, 'RUNNING');
+    expect(evalRepo.get(db, b)?.error_code).toBeNull();
     db.close();
   });
 });

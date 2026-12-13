@@ -226,7 +226,7 @@ const healthScore = computed(() => {
             <EmptyState
               v-else
               title="还没有训练任务"
-              description="Phase 3 将接入 LLaMA-Factory 引擎。当前版本已完成环境与 Worker 链路，任务执行尚未开放。"
+              description="到「训练配置」选模型、数据集与环境即可开跑；训练中的 loss 与检查点会实时出现在这里。"
             >
               <template #icon>
                 <ListChecks :size="15" />

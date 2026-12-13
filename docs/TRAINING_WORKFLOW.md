@@ -58,7 +58,7 @@ Core 只绑定 `127.0.0.1`。首次启动会执行真实探测（OS / GPU / Pyth
 **不要新建环境**：已有 venv 里的依赖往往已经调好，新建既慢又可能冲突。用「接入已有环境」。
 
 路径格式：
-- WSL：`/home/chan/pytorch`（可指向项目目录，会自动识别其中的 `.venv`）
+- WSL：`/home/<user>/pytorch`（可指向项目目录，会自动识别其中的 `.venv`）
 - Windows：`D:\envs\train`
 
 WSL 环境必须填写发行版名（如 `Ubuntu`）。接入过程：
@@ -73,7 +73,7 @@ API：
 ```bash
 curl -X POST http://127.0.0.1:7317/api/environments/attach \
   -H "content-type: application/json" \
-  -d '{"distro":"Ubuntu","path":"/home/chan/pytorch","name":"wsl-pytorch"}'
+  -d '{"distro":"Ubuntu","path":"/home/<user>/pytorch","name":"wsl-pytorch"}'
 ```
 
 校验结果示例（本机实测）：
@@ -97,10 +97,10 @@ curl -X POST http://127.0.0.1:7317/api/environments/attach \
 POST /api/models/import  {"path":"D:\\models\\Qwen2.5-7B-Instruct","name":"qwen"}
 ```
 
-**WSL 内的模型**：路径填 Linux 视角（如 `/home/chan/models/Qwen2.5-7B`），并带 `distro`：
+**WSL 内的模型**：路径填 Linux 视角（如 `/home/<user>/models/Qwen2.5-7B`），并带 `distro`：
 
 ```
-POST /api/models/import  {"path":"/home/chan/models/Qwen2.5-7B","distro":"Ubuntu","name":"qwen-wsl"}
+POST /api/models/import  {"path":"/home/<user>/models/Qwen2.5-7B","distro":"Ubuntu","name":"qwen-wsl"}
 ```
 
 系统通过 `\\wsl.localhost\<distro>\...` 只读映射解析文件，数据库保存 Linux 路径，
@@ -109,7 +109,7 @@ POST /api/models/import  {"path":"/home/chan/models/Qwen2.5-7B","distro":"Ubuntu
 **魔搭（ModelScope）下载的目录**可以直接填仓库级路径，系统会自动下潜：
 
 ```
-/home/chan/pytorch/model/Qwen--Qwen3.5-0.8B          → 自动进入 snapshots/master
+/home/<user>/pytorch/model/Qwen--Qwen3.5-0.8B          → 自动进入 snapshots/master
 ~/.cache/modelscope/hub/models/Qwen/Qwen3.5-0.8B     → ~ 按运行时 $HOME 展开
 ```
 

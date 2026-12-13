@@ -67,7 +67,11 @@ def main(argv: list[str]) -> int:
     # 离线优先：transformers 5.x 会尝试从 HF 拉取 kernels（如 kernels-community/rotary），
     # 网络不可达时会在首次前向长时间阻塞后抛错。本地训练不应该依赖外网。
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    # 关闭 transformers 5.x 的 hub kernels：from_pretrained 默认 use_kernels=True，
+    # 会在加载过程中解析并拉取预编译 kernel（如 kernels-community/fla）；离线环境下这一步
+    # 直接抛 ValueError，等加载后再 set_use_kernels(False) 已经来不及。
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    os.environ.setdefault("USE_HUB_KERNELS", "0")
 
     if not argv:
         print("usage: trainer_peft.py <config.json>", file=sys.stderr)
@@ -185,7 +189,8 @@ def main(argv: list[str]) -> int:
         model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch_dtype, **load_kwargs)
     except TypeError:
         model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch_dtype, **load_kwargs)
-    # 关闭 kernels 后端：改用纯 PyTorch 实现，避免任何远端内核依赖
+    # 兜底：真正的关闭靠文件顶部的 USE_HUB_KERNELS=0（加载前生效）。
+    # 这里再调一次是为了覆盖「外部直接调用本模块、没走我们环境变量」的场景。
     try:
         if hasattr(model, "set_use_kernels"):
             model.set_use_kernels(False)

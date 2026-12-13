@@ -1,5 +1,5 @@
 import type { Db } from './driver.js';
-import type { DatasetDTO, EnvironmentDTO, ModelDTO, TaskDTO, TaskState } from '@ft/protocol';
+import type { DatasetDTO, EnvironmentDTO, EvaluationState, ModelDTO, TaskDTO, TaskState } from '@ft/protocol';
 import { newId } from '../util/ids.js';
 
 const now = () => new Date().toISOString();
@@ -785,5 +785,103 @@ export const experimentRepo = {
   },
   getByTask(db: Db, taskId: string): ExperimentRow | undefined {
     return db.get<ExperimentRow>('SELECT * FROM experiment_records WHERE task_id = ?', [taskId]);
+  },
+};
+
+/* ------------------------------- evaluations --------------------------------- */
+
+export interface EvaluationRow {
+  id: string;
+  task_id: string | null;
+  model_id: string | null;
+  environment_id: string | null;
+  runtime_id: string | null;
+  dataset_version_id: string | null;
+  state: string;
+  adapter_path: string | null;
+  eval_path: string | null;
+  options_json: string;
+  results_json: string | null;
+  log_path: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string;
+}
+
+export const evalRepo = {
+  create(
+    db: Db,
+    input: {
+      taskId: string | null;
+      modelId: string | null;
+      environmentId: string;
+      runtimeId: string;
+      datasetVersionId: string | null;
+      adapterPath: string | null;
+      evalPath: string;
+      options: unknown;
+      logPath: string;
+    },
+  ): string {
+    const id = newId('evl');
+    db.run(
+      `INSERT INTO evaluations (id, task_id, model_id, environment_id, runtime_id, dataset_version_id,
+        state, adapter_path, eval_path, options_json, log_path, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'CREATED', ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        input.taskId,
+        input.modelId,
+        input.environmentId,
+        input.runtimeId,
+        input.datasetVersionId,
+        input.adapterPath,
+        input.evalPath,
+        JSON.stringify(input.options),
+        input.logPath,
+        now(),
+        now(),
+      ],
+    );
+    return id;
+  },
+  get(db: Db, id: string): EvaluationRow | undefined {
+    return db.get<EvaluationRow>('SELECT * FROM evaluations WHERE id = ?', [id]);
+  },
+  list(db: Db, limit = 100): EvaluationRow[] {
+    return db.all<EvaluationRow>('SELECT * FROM evaluations ORDER BY created_at DESC LIMIT ?', [limit]);
+  },
+  byState(db: Db, states: EvaluationState[]): EvaluationRow[] {
+    if (states.length === 0) return [];
+    const placeholders = states.map(() => '?').join(',');
+    return db.all<EvaluationRow>(`SELECT * FROM evaluations WHERE state IN (${placeholders})`, states);
+  },
+  setState(db: Db, id: string, state: EvaluationState, extra: { errorCode?: string | null; errorMessage?: string | null } = {}): void {
+    const sets = ['state = ?', 'updated_at = ?'];
+    const params: (string | null)[] = [state, now()];
+    if (extra.errorCode !== undefined) {
+      sets.push('error_code = ?');
+      params.push(extra.errorCode);
+    }
+    if (extra.errorMessage !== undefined) {
+      sets.push('error_message = ?');
+      params.push(extra.errorMessage);
+    }
+    if (state === 'RUNNING') {
+      sets.push('started_at = ?', 'error_code = NULL', 'error_message = NULL');
+      params.push(now());
+    }
+    if (state === 'COMPLETED' || state === 'FAILED' || state === 'CANCELLED' || state === 'INTERRUPTED') {
+      sets.push('finished_at = ?');
+      params.push(now());
+    }
+    params.push(id);
+    db.run(`UPDATE evaluations SET ${sets.join(', ')} WHERE id = ?`, params);
+  },
+  setResults(db: Db, id: string, json: string): void {
+    db.run('UPDATE evaluations SET results_json = ?, updated_at = ? WHERE id = ?', [json, now(), id]);
   },
 };

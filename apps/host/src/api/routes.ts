@@ -21,9 +21,12 @@ import {
   toTaskDTO,
 } from '../store/repos.js';
 import type { DatasetService, ModelService } from '../datasets/service.js';
+import { describeProbe, probeArchitecture } from '../models/probe-arch.js';
 import type { TaskManager } from '../tasks/manager.js';
+import type { EvalManager, CreateEvalInput } from '../tasks/eval.js';
 import type { MergeManager, CreateMergeInput } from '../tasks/merge.js';
 import type { CompareManager, CreateCompareInput } from '../tasks/compare.js';
+import type { RunnerManager, CreateRunnerInput } from '../tasks/runner.js';
 import { currentSchemaVersion } from '../store/migrate.js';
 import type { Router } from './router.js';
 import { safeJoin } from '../util/paths.js';
@@ -43,8 +46,10 @@ export interface CoreContext {
   models: ModelService;
   datasets: DatasetService;
   tasks: TaskManager;
+  evals: EvalManager;
   merges: MergeManager;
   compares: CompareManager;
+  runners: RunnerManager;
   startedAt: number;
   /** 最近一次探测报告（Providers 已根据它刷新） */
   probe: ProbeReport | null;
@@ -181,6 +186,28 @@ export function registerRoutes(router: Router, ctx: CoreContext): void {
       };
     })
     .add('POST', '/api/models/:id/reimport', async ({ params }) => ({ model: await ctx.models.reimport(params.id as string) }))
+    /* 用 transformers 的真实映射表回答「这个架构能不能训」，而不是靠架构名猜 */
+    .add('POST', '/api/models/:id/probe-trainable', async ({ params, body }) => {
+      const modelId = params.id as string;
+      const model = modelRepo.get(ctx.db, modelId);
+      if (!model) throw new FtError('FT_E4001', `模型不存在: ${modelId}`);
+      const b = (body ?? {}) as { environmentId?: string };
+      const env = b.environmentId
+        ? environmentRepo.get(ctx.db, b.environmentId)
+        : environmentRepo.list(ctx.db).find((e) => e.status === 'ready');
+      if (!env) throw new FtError('FT_E1101', '没有可用环境，无法探测（需要装了 transformers 的 Python 环境）');
+      if (env.status !== 'ready') throw new FtError('FT_E1103', `环境状态不是 ready: ${env.status}`);
+      const provider = ctx.providers.requireOrRestore(env.runtime_id);
+      const modelRuntime = provider.toRuntimePath(model.path);
+      if (!modelRuntime) throw new FtError('FT_E1203', `模型路径无法映射到运行时: ${model.path}`);
+      const probe = await probeArchitecture(
+        provider,
+        provider.venvPython(env.root_path),
+        ctx.config.workerDir,
+        modelRuntime,
+      );
+      return { probe, summary: describeProbe(probe), environmentId: env.id };
+    })
     .add('DELETE', '/api/models/:id', ({ params }) => {
       ctx.models.remove(params.id as string);
       return { removed: params.id };
@@ -299,6 +326,7 @@ export function registerRoutes(router: Router, ctx: CoreContext): void {
       const limit = Number(query.get('limit') ?? 100);
       return { tasks: taskRepo.list(ctx.db, Number.isFinite(limit) ? limit : 100).map(toTaskDTO) };
     })
+    /* --------------------------------- 批量评估 -------------------------------- */
     /* --------------------------------- Adapter 合并 -------------------------------- */
     /* -------------------------------- Prompt 对比 -------------------------------- */
     .add('GET', '/api/comparisons', () => ({ comparisons: ctx.compares.list() }))
@@ -319,6 +347,38 @@ export function registerRoutes(router: Router, ctx: CoreContext): void {
     })
     .add('GET', '/api/merges/:id', ({ params }) => ({ merge: ctx.merges.get(params.id as string) }))
     .add('POST', '/api/merges/:id/cancel', async ({ params }) => ({ merge: await ctx.merges.cancel(params.id as string) }))
+    .add('GET', '/api/evaluations', () => ({ evaluations: ctx.evals.list() }))
+    .add('POST', '/api/evaluations', async ({ body }) => {
+      const b = (body ?? {}) as CreateEvalInput;
+      return { evaluation: await ctx.evals.run(b) };
+    })
+    .add('GET', '/api/evaluations/:id', ({ params }) => ctx.evals.detail(params.id as string))
+    .add('POST', '/api/evaluations/:id/stop', async ({ params }) => ({ evaluation: await ctx.evals.stop(params.id as string) }))
+    /* -------------------------------- 运行模型 -------------------------------- */
+    .add('GET', '/api/runners', () => ({ runners: ctx.runners.list() }))
+    .add('POST', '/api/runners', async ({ body }) => {
+      const b = (body ?? {}) as CreateRunnerInput;
+      if (!b.modelId) throw new FtError('FT_E2002', '缺少 modelId');
+      return { runner: await ctx.runners.create(b) };
+    })
+    .add('GET', '/api/runners/:id', ({ params }) => ({ runner: ctx.runners.get(params.id as string) }))
+    .add('POST', '/api/runners/:id/messages', async ({ params, body }) => {
+      const content = (body as { content?: string } | null)?.content;
+      if (typeof content !== 'string') throw new FtError('FT_E2002', '缺少 content');
+      return { runner: await ctx.runners.send(params.id as string, content) };
+    })
+    .add('POST', '/api/runners/:id/stop', async ({ params }) => ({ runner: await ctx.runners.stop(params.id as string) }))
+    .add('POST', '/api/runners/:id/reset', ({ params }) => ({ runner: ctx.runners.reset(params.id as string) }))
+    .add('PATCH', '/api/runners/:id', ({ params, body }) => {
+      const b = (body ?? {}) as { system?: string; params?: Record<string, number | string> };
+      return {
+        runner: ctx.runners.update(params.id as string, {
+          ...(typeof b.system === 'string' ? { system: b.system } : {}),
+          ...(b.params ? { params: b.params } : {}),
+        }),
+      };
+    })
+    .add('DELETE', '/api/runners/:id', ({ params }) => ({ runner: ctx.runners.close(params.id as string) }))
     .add('GET', '/api/capabilities/:runtimeId', ({ params }) => {
       const id = params.runtimeId as string;
       const runtime = ctx.probe ? ctx.providers.dtoList(ctx.probe).find((r) => r.id === id) : null;

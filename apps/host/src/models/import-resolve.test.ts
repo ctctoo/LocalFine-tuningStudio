@@ -139,15 +139,64 @@ describe('可训练性判定', () => {
     expect(info.warnings.filter((w) => w.includes('不可训练'))).toHaveLength(0);
   });
 
-  it('多模态 ConditionalGeneration 明确指出无法训练', () => {
+  it('统一多模态配置（带 text_config）不阻断，只提示只训文本塔', () => {
     const dir = tmp();
-    makeModel(path.join(dir, 'vl'), 'Qwen3_5ForConditionalGeneration');
-    fs.writeFileSync(path.join(dir, 'vl', 'preprocessor_config.json'), '{}');
-    const info = inspectModelDir(path.join(dir, 'vl'));
+    fs.mkdirSync(dir, { recursive: true });
+    // 真实 Qwen3.5 的 config 形状：多模态统一配置，视觉塔与文本塔共用一个 config
+    fs.writeFileSync(
+      path.join(dir, 'config.json'),
+      JSON.stringify({
+        architectures: ['Qwen3_5ForConditionalGeneration'],
+        model_type: 'qwen3_5',
+        text_config: { hidden_size: 64, num_hidden_layers: 2, vocab_size: 256 },
+        vision_config: { depth: 2 },
+        image_token_id: 248056,
+      }),
+    );
+    fs.writeFileSync(path.join(dir, 'model.safetensors'), Buffer.alloc(16));
+    fs.writeFileSync(path.join(dir, 'tokenizer.json'), '{}');
+    const info = inspectModelDir(dir);
     expect(info.modality).toBe('multimodal');
+    // transformers 的 AutoModelForCausalLM 会把它映射到文本塔（实测 Qwen3_5ForCausalLM）
+    expect(info.trainable).toBe(true);
+    expect(info.warnings.filter((w) => w.includes('不可训练'))).toHaveLength(0);
+    expect(info.warnings.some((w) => w.includes('只更新文本部分'))).toBe(true);
+  });
+
+  it('编码器-解码器结构仍然阻断（不能按 CausalLM 训练）', () => {
+    const dir = tmp();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'config.json'),
+      JSON.stringify({ architectures: ['T5ForConditionalGeneration'], d_model: 512, vocab_size: 32128 }),
+    );
+    fs.writeFileSync(path.join(dir, 'model.safetensors'), Buffer.alloc(16));
+    fs.writeFileSync(path.join(dir, 'tokenizer.json'), '{}');
+    const info = inspectModelDir(dir);
     expect(info.trainable).toBe(false);
     const blocked = info.warnings.find((w) => w.includes('不可训练'));
-    expect(blocked).toContain('Qwen3_5ForConditionalGeneration');
+    expect(blocked).toContain('T5ForConditionalGeneration');
+  });
+
+  it('视觉到文本架构静态无法分辨，交由训练前探测拦截', () => {
+    const dir = tmp();
+    fs.mkdirSync(dir, { recursive: true });
+    // Llava 的真实形状：有 text_config，但 AutoModelForCausalLM 里没有 llava 映射
+    fs.writeFileSync(
+      path.join(dir, 'config.json'),
+      JSON.stringify({
+        architectures: ['LlavaForConditionalGeneration'],
+        model_type: 'llava',
+        text_config: { hidden_size: 64 },
+        vision_config: { depth: 2 },
+      }),
+    );
+    fs.writeFileSync(path.join(dir, 'model.safetensors'), Buffer.alloc(16));
+    fs.writeFileSync(path.join(dir, 'tokenizer.json'), '{}');
+    const info = inspectModelDir(dir);
+    // 静态规则只保证不误杀；真实能否加载由 probe 用 transformers 回答
+    expect(info.trainable).toBe(true);
+    expect(info.warnings.some((w) => w.includes('探测'))).toBe(true);
   });
 
   it('只有 GGUF 权重时拒绝判定为可训练', () => {

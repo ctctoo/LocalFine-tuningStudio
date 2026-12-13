@@ -7,7 +7,7 @@
 | P1 | 工程骨架 + 双运行环境 + 探测 + uv/venv 环境 + Worker 通信 + Dashboard | **进行中 → 已实现并验证** |
 | P2 | 模型导入识别 + 数据集校验/清洗/划分/Token 统计 | **已实现并实测（Token 统计受依赖缺失限制）** |
 | P3 | 训练引擎适配 + LoRA + 预检查 + 实时监控 + 检查点/恢复 | **已实现并端到端实测（引擎为 transformers+PEFT）** |
-| P4 | 产物管理 / 导出 / 合并 / 对比 / 实验记录 | 骨架 + 关键路径 |
+| P4 | 产物管理 / 导出 / 合并 / 对比 / 实验记录 / 运行模型 | **已实现并实测（批量评估、合并、Prompt 对比、运行模型 Playground）** |
 | P5 | Unsloth / TRL / GGUF / 多卡 / 远程 Linux | 未开始（不影响 MVP 独立交付） |
 
 ## P1 交付清单与验收
@@ -66,8 +66,12 @@
 | 实验归档 | `experiment_records` 自动写入配置、环境快照、数据集版本、final/best loss |
 | 实验对比 | `GET /api/experiments` + `/experiments` 页，勾选两条对比 13 项 |
 | Adapter 导出 | `POST /api/tasks/:id/export`，5 文件 + sha256 manifest |
+| 批量评估 | `worker/tools/batch_eval.py` + `eval_runner.py` + `tasks/eval.ts` + `/evaluations` 页；base vs adapter 真实 loss 与生成对比 |
+| Adapter 合并 | `merge_runner.py` + `tasks/merge.ts`；CPU 合并、产物自检、`merge_manifest.json`（sha256） |
+| Prompt 对比 | `compare_runner.py` + `tasks/compare.ts`；同一组 Prompt 依次跑基座与 adapter |
+| 运行模型 | `run_runner.py` + `tasks/runner.ts` + `/runner` 页；常驻进程、流式输出、可中断、多轮上下文、基座+Adapter 加载 |
 
-未做：Adapter 与基座合并为完整模型、自定义 Prompt 回答对比、测试集批量评估。
+P4 全部交付项已完成。运行模型仅覆盖加载与对话；**不提供** OpenAI 兼容的对外服务端点（列为 P5）。
 
 ## 验证纪律
 

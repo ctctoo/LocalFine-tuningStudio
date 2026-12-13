@@ -533,7 +533,7 @@ const statusMeta = (status: EnvironmentDTO['status']) => {
     </Panel>
 
     <!-- Worker 链路 -->
-    <Panel title="Python Worker 通信链路" subtitle="Phase 1 验收项：真实拉起进程 + JSONL 握手 + 心跳">
+    <Panel title="Python Worker 通信链路" subtitle="真实拉起进程 + JSONL 握手 + 心跳">
       <div class="flex flex-wrap items-center gap-2">
         <button class="ft-btn ft-btn-primary text-2xs" :disabled="workerBusy" @click="startWorker">
           <Play :size="12" /> 启动 Worker

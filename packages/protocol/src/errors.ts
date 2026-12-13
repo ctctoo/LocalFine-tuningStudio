@@ -14,6 +14,7 @@ export const ERROR_CODES = {
   FT_E2003: { code: 'FT-E2003', http: 404, message: '检查点不存在或不可恢复' },
   FT_E3001: { code: 'FT-E3001', http: 400, message: '数据集格式非法' },
   FT_E4001: { code: 'FT-E4001', http: 400, message: '模型目录不符合 Hugging Face 格式' },
+  FT_E4003: { code: 'FT-E4003', http: 400, message: '当前引擎无法加载该模型架构（不可训练）' },
   FT_E5001: { code: 'FT-E5001', http: 500, message: '协议版本不兼容' },
   FT_E5002: { code: 'FT-E5002', http: 500, message: '事件 schema 校验失败' },
   FT_E5003: { code: 'FT-E5003', http: 500, message: 'Worker 意外退出' },

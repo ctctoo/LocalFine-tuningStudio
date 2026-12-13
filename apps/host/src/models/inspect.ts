@@ -17,7 +17,7 @@ export interface ModelInspection {
   kind: 'base' | 'lora_adapter' | 'merged' | 'quantized' | 'unverified';
   architecture: string | null;
   paramsCount: number | null;
-  paramsSource: 'index' | 'config-estimate' | 'none';
+  paramsSource: 'index' | 'manifest' | 'config-estimate' | 'none';
   hiddenSize: number | null;
   numLayers: number | null;
   vocabSize: number | null;
@@ -216,6 +216,21 @@ export function inspectModelDir(inputPath: string, fsDir?: string): ModelInspect
 
   // 合并产物的判据是 merge_manifest.json（由 merge_runner 写入），不是目录名或命名约定
   const hasMergeManifest = names.has('merge_manifest.json');
+  if (hasMergeManifest) {
+    // 合并时基座是 CausalLM 文本塔，config 只剩文本字段，按 config 推算会低估（如 619M vs 真实 752M）。
+    // 清单里的 paramsCount 是 merge_and_unload 后实测的，优先采用。
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'merge_manifest.json'), 'utf8')) as {
+        paramsCount?: number;
+      };
+      if (typeof manifest.paramsCount === 'number' && manifest.paramsCount > 0) {
+        paramsCount = manifest.paramsCount;
+        paramsSource = 'manifest';
+      }
+    } catch {
+      /* 清单损坏不影响其它元数据 */
+    }
+  }
 
   let kind: ModelInspection['kind'];
   if (hasAdapterConfig) kind = 'lora_adapter';
@@ -233,14 +248,16 @@ export function inspectModelDir(inputPath: string, fsDir?: string): ModelInspect
 
   // ── 模态与「能不能训练」：导入是登记元数据，但必须提前说清后续会失败的地方 ──
   const modality = detectModality(config, names);
-  const blockers = collectBlockers({
+  const { blockers, cautions } = collectBlockers({
     architecture: architectures[0] ?? null,
     hasTokenizer: tokenizerFiles.length > 0,
     weightFiles,
     hasAdapterConfig,
     modality,
+    hasTextConfig: config.text_config !== undefined && typeof config.text_config === 'object',
   });
   for (const b of blockers) warnings.push(`【不可训练】${b}`);
+  for (const c of cautions) warnings.push(`【注意】${c}`);
 
   return {
     name: suggestName(dirRuntime),
@@ -324,34 +341,63 @@ function detectModality(config: Record<string, unknown>, names: Set<string>): Mo
 }
 
 const CAUSAL_SUPPORTED = /ForCausalLM$|LMHeadModel$/;
-const NON_CAUSAL = /ForConditionalGeneration$|ForVision2Seq$|ForImageTextToText$|ForSeq2SeqLM$|ForSpeechSeq2Seq$/;
+/**
+ * 明确不可能走 CausalLM 的架构（编码器-解码器 / 视觉到文本 / 语音）。
+ * 注意：*ForConditionalGeneration **不在**此列 —— Qwen3.5 这类「统一多模态配置」
+ * （带 text_config）会被 transformers 的 AutoModelForCausalLM 映射到纯文本塔，
+ * 实测 Qwen3_5ForConditionalGeneration → Qwen3_5ForCausalLM，可正常 LoRA 训练。
+ * 能否加载最终由训练启动前的探测确认，这里只做静态初筛。
+ */
+const NON_CAUSAL = /ForVision2Seq$|ForImageTextToText$|ForSeq2SeqLM$|ForSpeechSeq2Seq$/;
+const CONDITIONAL_GEN = /ForConditionalGeneration$/;
 
-/** 汇总"导入后无法训练"的确定原因；每条都可直接指导用户下一步。 */
+/** 汇总"导入后无法训练"的确定原因；blockers 阻断训练，cautions 只提醒。 */
 function collectBlockers(input: {
   architecture: string | null;
   hasTokenizer: boolean;
   weightFiles: string[];
   hasAdapterConfig: boolean;
   modality: Modality;
-}): string[] {
-  const out: string[] = [];
+  hasTextConfig: boolean;
+}): { blockers: string[]; cautions: string[] } {
+  const blockers: string[] = [];
+  const cautions: string[] = [];
   const onlyGguf = input.weightFiles.length > 0 && input.weightFiles.every((f) => f.endsWith('.gguf'));
   if (onlyGguf) {
-    out.push('权重只有 GGUF 格式，当前引擎用 transformers 加载原始权重，无法训练');
+    blockers.push('权重只有 GGUF 格式，当前引擎用 transformers 加载原始权重，无法训练');
   }
   if (!input.hasTokenizer && !input.hasAdapterConfig) {
-    out.push('缺少 tokenizer 文件，训练时无法编码数据（需要 tokenizer.json 或 tokenizer.model）');
+    blockers.push('缺少 tokenizer 文件，训练时无法编码数据（需要 tokenizer.json 或 tokenizer.model）');
   }
-  if (input.architecture && NON_CAUSAL.test(input.architecture)) {
-    out.push(
+
+  let conditionalHandled = false;
+  if (input.architecture && CONDITIONAL_GEN.test(input.architecture)) {
+    if (input.hasTextConfig) {
+      // 统一多模态配置：视觉塔与文本塔共用一个 config，CausalLM 只取文本部分
+      conditionalHandled = true;
+      if (input.modality === 'multimodal') {
+        cautions.push(
+          `${input.architecture} 是多模态统一配置（含 text_config）：若 AutoModelForCausalLM 支持该结构则只取文本塔，` +
+            '训练只更新文本部分、视觉输入被忽略；能否加载以训练启动前的探测为准',
+        );
+      }
+    } else {
+      blockers.push(
+        `架构 ${input.architecture} 是编码器-解码器 / 条件生成结构，当前引擎只按 AutoModelForCausalLM 加载；` +
+          '需换用纯文本 CausalLM 模型',
+      );
+    }
+  } else if (input.architecture && NON_CAUSAL.test(input.architecture)) {
+    blockers.push(
       `架构 ${input.architecture} 不是 CausalLM，当前引擎只加载 AutoModelForCausalLM；` +
         '需换用纯文本模型或扩展引擎适配',
     );
   } else if (input.architecture && !CAUSAL_SUPPORTED.test(input.architecture) && !input.hasAdapterConfig) {
-    out.push(`架构 ${input.architecture} 未确认为 CausalLM，训练前需验证能否加载`);
+    blockers.push(`架构 ${input.architecture} 未确认为 CausalLM，训练前需验证能否加载`);
   }
-  if (input.modality === 'multimodal' && out.length === 0) {
-    out.push('检测到视觉/音频输入，训练仅覆盖文本部分，多模态数据会被忽略');
+
+  if (input.modality === 'multimodal' && !conditionalHandled && blockers.length === 0) {
+    cautions.push('检测到视觉/音频输入，训练仅覆盖文本部分，多模态数据会被忽略');
   }
-  return out;
+  return { blockers, cautions };
 }

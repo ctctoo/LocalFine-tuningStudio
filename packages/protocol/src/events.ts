@@ -17,6 +17,13 @@ export const WORKER_EVENTS = [
   'task_completed',
   'task_failed',
   'task_cancelled',
+  'eval_started',
+  'eval_log',
+  'eval_result',
+  'eval_generation',
+  'eval_completed',
+  'eval_failed',
+  'eval_cancelled',
 ] as const;
 export type WorkerEventName = (typeof WORKER_EVENTS)[number];
 
@@ -36,7 +43,11 @@ export const HOST_EVENTS = [
   'task_state_changed',
   'task_progress',
   'task_log',
+  'eval_state_changed',
   'checkpoint_saved',
+  'runner_state',
+  'runner_delta',
+  'runner_message',
   'error',
 ] as const;
 export type HostEventName = (typeof HOST_EVENTS)[number];

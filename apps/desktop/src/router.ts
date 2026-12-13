@@ -7,6 +7,8 @@ const routes: RouteRecordRaw[] = [
   { path: '/training', name: 'training', component: () => import('./views/TrainingView.vue'), meta: { title: '训练配置' } },
   { path: '/tasks', name: 'tasks', component: () => import('./views/TasksView.vue'), meta: { title: '任务' } },
   { path: '/experiments', name: 'experiments', component: () => import('./views/ExperimentsView.vue'), meta: { title: '实验' } },
+  { path: '/evaluations', name: 'evaluations', component: () => import('./views/EvaluationsView.vue'), meta: { title: '评估' } },
+  { path: '/runner', name: 'runner', component: () => import('./views/RunnerView.vue'), meta: { title: '运行模型' } },
   {
     path: '/environments',
     name: 'environments',

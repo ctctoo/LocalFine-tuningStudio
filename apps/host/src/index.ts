@@ -6,7 +6,7 @@ import { ensureDirs } from './util/paths.js';
 import { isPidAlive, killTree } from './util/exec.js';
 import { Db } from './store/driver.js';
 import { runMigrations, currentSchemaVersion } from './store/migrate.js';
-import { environmentRepo, processRepo, taskRepo } from './store/repos.js';
+import { environmentRepo, evalRepo, processRepo, taskRepo } from './store/repos.js';
 import { EventBus } from './events/bus.js';
 import { ProbeService } from './probes/index.js';
 import { ProviderRegistry } from './providers/registry.js';
@@ -16,6 +16,8 @@ import { DatasetService, ModelService } from './datasets/service.js';
 import { TaskManager } from './tasks/manager.js';
 import { MergeManager } from './tasks/merge.js';
 import { CompareManager } from './tasks/compare.js';
+import { EvalManager } from './tasks/eval.js';
+import { RunnerManager } from './tasks/runner.js';
 import { createServer } from './api/server.js';
 import type { CoreContext } from './api/routes.js';
 
@@ -73,6 +75,13 @@ function recoverAfterCrash(ctx: { db: Db; bus: EventBus; supervisor: WorkerSuper
     );
     ctx.bus.emit('task_state_changed', { taskId: task.id, from: task.state, to: 'INTERRUPTED', reason: 'core restart' }, task.id);
   }
+
+  const stuckEvals = evalRepo.byState(ctx.db, ['CREATED', 'RUNNING']);
+  for (const row of stuckEvals) {
+    log.warn('evaluation interrupted by core restart', { evalId: row.id, state: row.state });
+    evalRepo.setState(ctx.db, row.id, 'INTERRUPTED', { errorCode: 'FT-E5003', errorMessage: 'Core 重启前评估未正常结束' });
+    ctx.bus.emit('eval_state_changed', { evaluationId: row.id, from: row.state, to: 'INTERRUPTED', reason: 'core restart' }, row.id);
+  }
 }
 
 async function main(): Promise<void> {
@@ -107,6 +116,8 @@ async function main(): Promise<void> {
   const tasks = new TaskManager(db, providers, supervisor, bus, config.paths, config.workerDir);
   const merges = new MergeManager(db, providers, bus, config.paths, config.workerDir, models);
   const compares = new CompareManager(db, providers, bus, config.paths, config.workerDir, models);
+  const evals = new EvalManager(db, providers, supervisor, bus, config.paths, config.workerDir);
+  const runners = new RunnerManager(db, providers, bus, config.paths, config.workerDir, models);
 
   const ctx: CoreContext = {
     config,
@@ -121,6 +132,8 @@ async function main(): Promise<void> {
     tasks,
     merges,
     compares,
+    evals,
+    runners,
     startedAt: Date.now(),
     probe: null,
   };
@@ -197,6 +210,11 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     log.info('shutting down', { signal, exitCode });
+    try {
+      runners.shutdown();
+    } catch (e) {
+      log.warn('runner shutdown failed', { error: (e as Error).message });
+    }
     try {
       await supervisor.stop(5_000);
     } catch (e) {

@@ -109,7 +109,7 @@
 
 | 步骤 | 命令 | 结果 |
 |---|---|---|
-| 接入 | `POST /api/environments/attach {distro:"Ubuntu", path:"/home/chan/pytorch"}` | ✅ 自动识别 `.venv`，登记为 `manager=external` |
+| 接入 | `POST /api/environments/attach {distro:"Ubuntu", path:"/home/<user>/pytorch"}` | ✅ 自动识别 `.venv`，登记为 `manager=external` |
 | Python | 同上返回 | ✅ 3.11（来自 `pyvenv.cfg`） |
 | 依赖 | 同上 | ✅ torch 2.15.0 / CUDA **13.2** / transformers 5.26.0 / peft 0.22.0 / accelerate 1.16.0 / trl 1.19.0 / datasets 5.2.0 / uv 0.13.13 |
 | 缺失项 | 同上 | ✅ bitsandbytes、llamafactory 均为 null（未安装） |
@@ -127,7 +127,7 @@ CUDA 可在运行时内真正调用。执行式校验需 `wsl.exe` 放行后由�
 
 ## 2.8 Phase 3 端到端训练（实测通过，WSL + 真实 GPU）
 
-前置：`wsl.exe` 已放行；训练环境为已接入的 `/home/chan/pytorch/.venv`（Python 3.11.18 / torch 2.15.0+cu132）。
+前置：`wsl.exe` 已放行；训练环境为已接入的 `/home/<user>/pytorch/.venv`（Python 3.11.18 / torch 2.15.0+cu132）。
 
 | 项 | 验证方式 | 结果 |
 |---|---|---|
@@ -170,20 +170,195 @@ CUDA 可在运行时内真正调用。执行式校验需 `wsl.exe` 放行后由�
 3. `training_metrics` 的 `ON CONFLICT DO UPDATE` 不更新 `eval_loss`，同 step 的 train/eval 事件互相覆盖 → 改为 COALESCE 保留两侧值。
 4. 导出响应读取检查写错层级（`out.files` 应为 `out.data.files`）→ 测试脚本修正，API 本身正常。
 
+## 2.10 批量评估接入 API 与前端（实测通过，WSL + 真实 GPU）
+
+前置：`.runtime-test` 数据目录（Phase 3/4 实测留存），已完成任务 `tsk_…YEM6E50D`（tiny-llm + LoRA adapter），
+环境 `wsl-pytorch`（/home/<user>/pytorch/.venv，torch 2.15.0+cu132）。Core 以 `FT_DATA_DIR=./.runtime-test FT_HOST_PORT=7417` 启动。
+
+| 项 | 验证方式 | 结果 |
+|---|---|---|
+| 迁移 004 | `GET /api/health` | ✅ schemaVersion=4，`evaluations` 表创建 |
+| 任务派生评估 | `POST /api/evaluations {taskId}` | ✅ 自动取任务的模型/环境/adapter/val.jsonl，路径映射为 /mnt/d/…，RUNNING |
+| base vs adapter 结果 | `GET /api/evaluations/:id` | ✅ base full 6.28104 / adapter 6.23123（与训练 eval loss 6.2311 一致）；4 样本逐条 loss；cuda=true |
+| 生成对比 | 同上 results.generations | ✅ base/adapter 各 2 条贪心续写（tiny 模型输出乱码属预期，非伪造） |
+| 自定义模式（仅基座） | `POST /api/evaluations {modelId,environmentId,datasetId}` | ✅ COMPLETED，base full 6.28104 与任务模式可复现一致 |
+| 并发保护 | 训练/评估运行中再次发起 | ✅ 代码拒绝（FT-E2001）；Worker 侧 `start_eval` 亦拒绝与训练并行 |
+| UI 渲染 | 内置浏览器打开 `/#/evaluations` | ✅ 侧边栏「评估」、创建表单、记录列表、对比表、生成对比、逐样本表、日志尾部全部真实数据；控制台 0 错误 |
+| UI 黄金路径 | 页面点击「开始评估」 | ✅ toast「评估已启动」→ 运行中（按钮禁用+原因）→ 3s 轮询 → 已完成，对比表 base 6.2810 / adapter 6.2312 |
+| 崩溃恢复 | Core 重启时 RUNNING/CREATED 评估 | ✅ 代码收敛为 INTERRUPTED（与训练同纪律） |
+
+**未实测**：`POST /api/evaluations/:id/stop`（tiny 模型全程约 4s，来不及在运行中停止；
+停止命令链路与状态机有代码覆盖与单测，真机停止待较大模型上补测）。
+
+新增单测 2 例（评估仓储：创建→运行→结果→完成；失败错误码与 byState），全套 68 例通过。
+
+## 2.11 运行模型（Playground）实测通过，WSL + 真实 GPU
+
+前置同上（`FT_DATA_DIR=./.runtime-test FT_HOST_PORT=7417`），模型：`Qwen3.5-0.8B`（真实权重，chat_template 存在）、
+`tiny-llm`（无 chat_template，验证 alpaca 回落）、`qwen-0.6b-text + qwen-wsl-adapter`（基座 + Adapter）。
+
+设计要点：**常驻进程 + stdin 命令流**。模型只加载一次，之后每次提问投递 `generate` 命令；
+`stop` 通过 `StoppingCriteria` 中断而不是杀进程（杀了就得重新等几十秒加载）。
+
+| 项 | 验证方式 | 结果 |
+|---|---|---|
+| 常驻加载 | `POST /api/runners` → 轮询 | ✅ LOADING → READY；0.8B 加载 5.6s，tiny 4.0–7.7s（首次含 CUDA 初始化） |
+| 真流式 | WS `runner_delta` | ✅ 单轮 42 帧、143 字符；0.8B 约 14–20 tok/s；帧按 40ms 合并后推送 |
+| 多轮上下文 | 连续两轮提问 | ✅ 第二轮带完整历史（messages=4）；「再说短一点」回答确实变短 |
+| 中文链路 | system + prompt 全中文 | ✅ Node → wsl.exe → Python 无乱码（`lastPrompt` 回显与输入一致） |
+| **中断生成** | 生成中点「停止」 | ✅ `stopped=true`，内容截断在 22 tok；状态回到 READY，模型未卸载，可直接继续问 |
+| 停止的边界 | 生成已结束时下发 stop | ✅ 返回 `reqId=null` 的空操作，不会误伤下一条消息 |
+| 模板回落 | tiny（无 chat_template） | ✅ 自动用 alpaca（与训练模板一致）；0.8B 自动用 chat（`<|im_start|>…`） |
+| 模板切换 | 参数行改 auto/chat/alpaca | ✅ PATCH 后下次生成即生效，`lastPrompt` 同步变化 |
+| 基座 + Adapter | `modelId` + `adapterModelId` | ✅ `PeftModel.from_pretrained` 加载，`modelPath` 记录 `base + adapter` |
+| 清空上下文 | `POST /api/runners/:id/reset` | ✅ messages 归零，模型不重载；下一轮 promptTokens 只含本轮 |
+| 卸载 | `DELETE /api/runners/:id` | ✅ 先下发 exit 等收尾，3s 未退再 killTree；状态 CLOSED，历史保留 |
+| 崩溃/重启语义 | Core 重启后 `GET /api/runners` | ✅ 历史会话恢复为 CLOSED（进程已不存在，不伪装可继续对话） |
+| 事件总线卫生 | 长对话后检查补发缓冲 | ✅ `runner_delta` 走 `emitEphemeral`，不进环形缓冲，不会把训练进度挤出补发窗口 |
+| UI 黄金路径 | 内置浏览器 `/#/runner` | ✅ 选模型 → 加载到显存 → 就绪 → 输入 → 流式回答 → 点停止 → 「已中断」标记；控制台 0 错误 |
+| 单测 | `npm test` | ✅ 126 例全过（新增 7 例：参数夹取、历史构造、协议行解析含噪声与数组） |
+
+**本轮修掉的真实缺陷**
+
+1. 测试初期误判「停止无效」：`wsl.exe` 会在进程启动前预缓冲 stdin，导致连同 `stop` 一起提前到达。
+   改用驱动脚本按 delta 计数下发 stop 后，才验证到真实中断（认识错误本身就是验证的一部分）。
+2. 协议行解析把 JSON 数组当事件对象（`typeof [] === 'object'`）→ 显式排除数组，补单测。
+3. Python 侧 `exit` 与循环结束各发一次 `bye` → 去重；退出前先 `shutdown()` 让当前生成收尾。
+4. `for line in sys.stdin` 的 read-ahead 会拖延 stop → 改 `readline()` 逐行读取。
+5. 用户气泡 `bg-accent/12` 在浅色主题下几乎没有对比度 → 改 `bg-accent/15` + 边框。
+6. 参数行加入模板下拉后「模板」被挤成竖排 → 标签 `whitespace-nowrap` + 固定宽度。
+7. 流式期间 transformers 的进度条会写 stdout → 协议行独占原始 stdout，库输出全部重定向 stderr。
+
+**已知取舍**：回答按纯文本渲染（不解析 Markdown），避免引入渲染依赖与注入面；
+`maxContext` 会被模型 `max_position_embeddings` 夹住并如实回显（tiny 显示 256 而非 4096）。
+
+## 2.12 架构「可训练性」判定修正（人工实测反馈触发）
+
+**问题**：导入 `Qwen3.5-0.8B` 后模型页显示
+「【不可训练】架构 Qwen3_5ForConditionalGeneration 不是 CausalLM…」，
+但该模型实际能训练。判定用的是架构名正则（`ForConditionalGeneration$` → 阻断），
+把「统一多模态配置」一概否定了。
+
+**实测证据**（WSL + 4090，transformers 5.26.0）：
+
+| 检查 | 结果 |
+|---|---|
+| `AutoModelForCausalLM.from_pretrained` | ✅ 返回 `Qwen3_5ForCausalLM`，752.4M 参数（无视觉塔） |
+| 纯文本 forward | ✅ loss 3.97（10 token prompt，不传 pixel_values） |
+| LoRA 注入 | ✅ 24 个模块 / 540,672 可训练参数（0.072%） |
+| backward | ✅ 24 个 LoRA 参数拿到非零梯度；梯度检查点可启用 |
+| **真实训练** | ✅ 22 步 / 76s，loss 4.5232 → 4.0202，产出 1 个 checkpoint |
+
+**修法（两层，不做字符串猜测）**：
+
+1. **静态只做初筛**：`*ForConditionalGeneration` 且带 `text_config` 时不再阻断，改为【注意】
+   「多模态统一配置：若 CausalLM 支持该结构则只取文本塔，训练只更新文本部分；能否加载以探测为准」。
+   `*ForVision2Seq` / `*ForImageTextToText` / `*ForSeq2SeqLM` / `*ForSpeechSeq2Seq` 以及无 `text_config` 的
+   条件生成结构仍然阻断。
+2. **训练启动前用 transformers 自己回答**：`worker/tools/probe_arch.py` 只读 config（几百毫秒，不加载权重），
+   查 `AutoModelForCausalLM._model_mapping` 得到映射类。`supported=false` → 抛 `FT-E4003`，
+   任务落 FAILED 并给出真实原因；探测本身没结论时**不阻断**（记录警告），不把工具故障当模型缺陷。
+
+**反向验证**：造一个真实形状的 `LlavaForConditionalGeneration` 目录（有 `text_config` + `vision_config`），
+它与 Qwen3.5 的 config 形状几乎一样、静态规则无法区分：
+
+| 项 | 结果 |
+|---|---|
+| 导入 | ✅ kind=base，只有【注意】，不误杀 |
+| 探测 | ✅ `supported=false`，`KeyError: LlavaConfig` |
+| 启动训练 | ✅ 拒绝：`FT-E4003 LlavaConfig 无法用 AutoModelForCausalLM 加载`，任务 FAILED |
+
+**模型页新增入口**：`POST /api/models/:id/probe-trainable` + 详情区「验证能否训练」按钮，
+不用先建任务就能拿到结论（`AutoModelForCausalLM → Qwen3_5ForCausalLM（transformers 5.26.0）`）。
+
+**遗留**：旧导入记录里的 warnings 是导入时写库的，规则更新后需要点一次「刷新」（reimport）才会重算。
+
+**教训**：用字符串正则替代事实判断，比不做判断更糟 —— 它会让能用的东西不可用，还带着确定的语气。
+
+## 2.13 离线环境下的 hub kernels 报错（人工实测反馈触发）
+
+**报错**（训练 Qwen3.5 时）：
+
+```
+ValueError: Version 3 of 'kernels-community/fla' is not available in the local cache
+and Hugging Face Hub is in offline mode.
+```
+
+栈顶在 `transformers/modeling_utils.py:3921 set_use_kernels(...)` → `kernelize` → `resolve_kernel_version`。
+
+**根因**：transformers 5.x 的 `from_pretrained` 默认 `use_kernels=None → True`，
+在**加载过程中**就调用 `kernelize(model)`，为 `use_kernel_forward_from_hub` 标记过的层（Qwen3.5 的
+`Qwen3_5GatedDeltaNet` 走 `kernels-community/fla`）解析并下载预编译 kernel。
+我们的代码是**加载之后**才 `model.set_use_kernels(False)` —— 此时已经在 `from_pretrained` 内部失败了。
+
+**修法**：在 worker 入口设置 `USE_HUB_KERNELS=0`（transformers 自己的开关，
+`_kernels_enabled()` 读这个变量，默认 `YES`），使 `from_pretrained` 直接走 `use_kernels=False` 分支，
+不进入 kernelize。覆盖 5 个入口：`run_runner` / `compare_runner` / `merge_runner` / `trainer_peft` / `batch_eval`。
+事后的 `set_use_kernels(False)` 保留为兜底（外部直接调用模块时仍生效）。
+
+**影响面**：所有需要 hub kernel 的架构，不只是 fla —— 之前 tiny / Qwen2.5 没触发是因为它们不依赖远端 kernel。
+
+**验证**（WSL + 4090，Qwen3.5-0.8B）：
+
+| 项 | 结果 |
+|---|---|
+| `USE_HUB_KERNELS=0` 下加载 | ✅ `use_kernels=False`，1.5s（对照默认 3.0s，kernelize 本身也有开销） |
+| 训练 | ✅ 22 步 / 68s，loss 4.5232 → 4.0097（与修复前一致，无副作用） |
+| 运行模型 | ✅ 加载→流式 26 帧→多轮→中断 stopped=true→卸载，全通过 |
+
+**说明**：本机因曾经成功解析过 fla 的版本元数据（缓存命中），无法 1:1 复现该 ValueError；
+但 `use_kernels=False` 从分支入口就绕过了 kernelize，是结构性规避，不依赖缓存状态。
+
+## 2.14 Adapter 合并被架构名挡住 + 参数量来源修正（人工实测反馈触发）
+
+**现象**：用户点「合并」后任务立刻失败：
+「基座架构 Qwen3_5ForConditionalGeneration 不是 CausalLM，无法用当前引擎合并」。
+用户因此认为「没有把 adapter 合并成一个模型的功能」——功能存在，但被同一类字符串规则拦了。
+
+**根因**：`merge_runner.py` 用 `arch.endswith("ForCausalLM")` 做硬门槛，与 2.12 修的
+导入判定是同一个错误：用架构名代替「加载结果」下结论。
+
+**修法**：
+
+1. 门槛只拦**确定不可能**的结构：`Vision2Seq` / `ImageTextToText` / `Seq2SeqLM` /
+   `SpeechSeq2Seq`，以及**没有** `text_config` 的条件生成结构。带 `text_config` 的统一多模态配置放行，
+   由真实加载结果回答。
+2. 合并完成后把 `config.architectures` 改写成实际类名（如 `Qwen3_5ForCausalLM`），
+   产物不再伪装成多模态模型——否则重新导入时又会触发 2.12 的提示，看起来像"合并没成功"。
+3. 加载与自检改用 5.x 的 `dtype=`（失败回退 `torch_dtype=`），与 trainer 保持一致。
+
+**实测**（WSL + 4090，基座 Qwen3.5-0.8B + 训练产出的 adapter）：
+
+| 项 | 结果 |
+|---|---|
+| 合并 | ✅ COMPLETED，44.5s（`arch_normalized` → `saved` → `verified`） |
+| 产物 config | ✅ `architectures: ["Qwen3_5ForCausalLM"]`，`vision_config` / `text_config` 均不再写出 |
+| 自检 | ✅ `verified: true`，6 个文件 |
+| 自动入库 | ✅ `resultModelId` 指向新模型（kind=merged） |
+| **独立加载对话** | ✅ 运行模型加载 22.5s → READY(cuda) → 回答「您好！我是您的简洁助手…」，14 tok / 7.3 tok/s |
+
+**顺带修正**：合并产物的参数量原先显示 619M（按 config 推算，因为文本塔的 config 已无视觉字段），
+而 manifest 里记录的是 `merge_and_unload` 后实测的 752,393,024。现在 `inspect` 优先采用 manifest：
+`paramsSource: 'manifest'`（前端显示「合并清单」）。实测导入后为 752,393,024 / manifest，且无任何警告。
+
+**遗留**：host 侧的 inspect 改动需要重启 Core 才生效；worker 侧（合并本身）因为是每次新起子进程，改完即生效。
+
 ## 3. 代码完成但**未实测**的项
 
 | 项 | 原因 | 风险与替代方案 |
 |---|---|---|
-| Tauri 2 桌面壳编译与打包 | 本机无 Rust/Cargo 与 MSVC Build Tools，且安装动作被安全策略拦截 | 壳只含窗口逻辑（约 40 行），业务不在壳内；工具链就绪后 `npm run tauri build` 即可产出 MSI/NSIS。当前以 Core 托管前端等效运行 |
-| WSL Provider 真实执行 | `wsl.exe` 被 Program Blacklist 禁止（非应用缺陷） | 路径映射与输出解析已用单元测试覆盖；放行后需补一次真机联调（`wsl -d <distro> -- python3 --version`） |
-| uv 安装路径探测 | 未安装 uv | 已实现 `PATH` + 常见目录双路发现；降级 venv 已验证 |
-| 引擎适配器运行 | 未安装 torch / LLaMA-Factory | Adapter 仅做配置翻译/指标解析/检查点识别，未接进程执行（Phase 3） |
-| 真实 HF 权重导入 | huggingface.co 不可达（502） | 解析逻辑用同格式结构体验证；网络恢复后应补一次真实 7B 目录导入 |
-| Tokenizer 实际分词 | 解释器内无 transformers | 统计脚本已实现并接好，返回 `unavailable` 并给出原因；装上即可用 |
+| 4bit（QLoRA）真实训练 | 环境内未安装 bitsandbytes；bnb 0.50.2 与 torch 2.15+cu132 的 kernel 兼容性未知 | 量化配置、`prepare_model_for_kbit_training`、`enable_input_require_grads` 已实现并有单测；UI 在缺依赖时禁用并给出安装入口，不伪造「已量化」 |
+| 7B 级模型全链路 | 本机仅有 0.8B 与 tiny 实测；显存 8GB | 合并按 CPU 进行（7B 约需 14GB 内存），路径与自检逻辑与 0.6B 相同；风险集中在耗时而非正确性 |
+| 评估/对比的 stop | tiny 模型 4s 跑完，来不及中断 | 运行模型的 stop 已在 0.8B 上真机验证（同一条 stdin + StoppingCriteria 链路）；评估侧待大模型补测 |
+| Tauri 2 桌面壳编译与打包 | 本机无 Rust/Cargo 与 MSVC Build Tools，安装动作被安全策略拦截 | 壳只含窗口逻辑，业务在独立 Core 进程；工具链就绪后 `npm run tauri build` 即可产出安装包。当前以 Core 托管前端等效运行 |
+| uv 创建环境 | 未安装 uv（`uv` 探测为 not_installed） | 自动降级 `python -m venv`，已实测可用 |
 
-## 4. 未开始（Phase 3–5）
+> 早期版本此表里的「WSL 被策略禁止」「未装 torch」「HF 不可达」「无真实权重」均已随环境放行/安装而失效，
+> 对应能力已在 2.6–2.10 与本次 2.11 中实测通过，故从表中移除。
 
-Adapter 合并为完整模型、模型回答对比与批量评估、Unsloth/TRL-DPO/GGUF/多卡/远程 Linux。
+## 4. 未开始（Phase 5）
+
+Unsloth、TRL/DPO、GGUF 导出、多卡、远程 Linux 运行时、OpenAI 兼容的本地推理服务端点。
 
 未实现的功能在 UI 中保持禁用或标注状态，不提供可点击的假按钮。
 
